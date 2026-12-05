@@ -15,6 +15,13 @@ CATEGORIAS_ATENDE = {
     "sugestao": "💡 Sugestão",
 }
 
+CATEGORIAS_CURTAS = {
+    "sac": "🫧 SAC",
+    "pagamentos": "💳 Pagamentos",
+    "denuncia": "🛡️ Denúncia",
+    "sugestao": "💡 Sugestão",
+}
+
 DB_POOL: ThreadedConnectionPool | None = None
 
 
@@ -154,10 +161,38 @@ def criar_schema_sac():
 
         CREATE INDEX IF NOT EXISTS idx_sac_mensagens_ticket
             ON sac_mensagens (ticket_id, id);
+
+        CREATE TABLE IF NOT EXISTS sac_config (
+            chave TEXT PRIMARY KEY,
+            valor TEXT NOT NULL
+        );
     """)
     conn.commit()
     cur.close()
     conn.close()
+
+
+def salvar_config_sac(chave: str, valor: str):
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("""
+        INSERT INTO sac_config (chave, valor)
+        VALUES (%s, %s)
+        ON CONFLICT (chave) DO UPDATE SET valor = EXCLUDED.valor
+    """, (chave, str(valor)))
+    conn.commit()
+    cur.close()
+    conn.close()
+
+
+def obter_config_sac(chave: str) -> str | None:
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT valor FROM sac_config WHERE chave = %s", (chave,))
+    row = cur.fetchone()
+    cur.close()
+    conn.close()
+    return row[0] if row else None
 
 
 def obter_perfil_jogador_ecco(user_id: int, fallback_username: str = "") -> tuple[str, str]:
@@ -281,6 +316,95 @@ def listar_atendentes_status() -> list[dict]:
     cur.close()
     conn.close()
     return [{"user_id": r[0], "identificador": r[1], "ticket_ativo": r[2]} for r in rows]
+
+
+def listar_tickets_fila(categoria: str | None = None) -> list[dict]:
+    """Lista tickets abertos na fila ou em atendimento, opcionalmente filtrados por categoria."""
+    conn = get_db()
+    cur = conn.cursor()
+    if categoria and categoria != "todas":
+        cur.execute("""
+            SELECT t.id, t.cliente_id, t.categoria, t.status, t.atendente_id,
+                   t.criado_em, a.identificador
+            FROM sac_tickets t
+            LEFT JOIN sac_atendentes a ON a.user_id = t.atendente_id
+            WHERE t.status IN ('aberto', 'em_atendimento') AND t.categoria = %s
+            ORDER BY (t.status = 'aberto') DESC, t.id ASC
+        """, (categoria,))
+    else:
+        cur.execute("""
+            SELECT t.id, t.cliente_id, t.categoria, t.status, t.atendente_id,
+                   t.criado_em, a.identificador
+            FROM sac_tickets t
+            LEFT JOIN sac_atendentes a ON a.user_id = t.atendente_id
+            WHERE t.status IN ('aberto', 'em_atendimento')
+            ORDER BY (t.status = 'aberto') DESC, t.id ASC
+        """)
+    rows = cur.fetchall()
+    cur.close()
+    conn.close()
+
+    resultado = []
+    for r in rows:
+        apelido, uname = obter_perfil_jogador_ecco(r[1])
+        resultado.append({
+            "id": r[0],
+            "cliente_id": r[1],
+            "categoria": r[2],
+            "status": r[3],
+            "atendente_id": r[4],
+            "criado_em": r[5],
+            "atendente_identificador": r[6],
+            "apelido_cli": apelido,
+            "user_cli": uname,
+        })
+    return resultado
+
+
+def obter_ticket_por_id(ticket_id: int) -> dict | None:
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT t.id, t.cliente_id, t.categoria, t.status, t.atendente_id,
+               t.criado_em, a.identificador
+        FROM sac_tickets t
+        LEFT JOIN sac_atendentes a ON a.user_id = t.atendente_id
+        WHERE t.id = %s
+    """, (ticket_id,))
+    r = cur.fetchone()
+    cur.close()
+    conn.close()
+    if not r:
+        return None
+    apelido, uname = obter_perfil_jogador_ecco(r[1])
+    return {
+        "id": r[0],
+        "cliente_id": r[1],
+        "categoria": r[2],
+        "status": r[3],
+        "atendente_id": r[4],
+        "criado_em": r[5],
+        "atendente_identificador": r[6],
+        "apelido_cli": apelido,
+        "user_cli": uname,
+    }
+
+
+def contar_fila_por_categoria() -> dict[str, int]:
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT categoria, COUNT(*)
+        FROM sac_tickets
+        WHERE status = 'aberto'
+        GROUP BY categoria
+    """)
+    contagem = {k: 0 for k in CATEGORIAS_ATENDE}
+    for cat, total in cur.fetchall():
+        contagem[cat] = total
+    cur.close()
+    conn.close()
+    return contagem
 
 
 def obter_ticket_cliente(cliente_id: int) -> dict | None:

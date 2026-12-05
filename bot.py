@@ -15,26 +15,39 @@ from telegram.ext import (
 from telegram.request import HTTPXRequest
 from sac_store import (
     CATEGORIAS_ATENDE,
+    CATEGORIAS_CURTAS,
+    TZ_ATENDE,
     abrir_ticket,
     aceitar_ticket,
     adicionar_atendente,
+    contar_fila_por_categoria,
     criar_schema_sac,
     definir_identificador,
     encerrar_ticket_e_gerar_txt,
     listar_atendentes_status,
     listar_mensagens_ticket,
+    listar_tickets_fila,
     obter_atendente,
+    obter_config_sac,
     obter_perfil_jogador_ecco,
     obter_ticket_atendente,
     obter_ticket_cliente,
+    obter_ticket_por_id,
     registrar_mensagem_sac,
     remover_atendente,
+    salvar_config_sac,
     transferir_ticket,
     validar_identificador,
 )
 
-TOKEN = os.environ["BOT_TOKEN"].strip()
-WEBHOOK_URL = os.environ["WEBHOOK_URL"].strip().rstrip("/")
+TOKEN = os.environ["BOT_TOKEN"].strip().strip('"').strip("'")
+_webhook_raw = (
+    os.environ.get("WEBHOOK_URL") or os.environ.get("RENDER_EXTERNAL_URL") or ""
+).strip().strip('"').strip("'").rstrip("/")
+if _webhook_raw and not _webhook_raw.startswith("http"):
+    _webhook_raw = f"https://{_webhook_raw}"
+WEBHOOK_URL = _webhook_raw
+
 _port_raw = os.environ.get("PORT", "").strip()
 PORT = int(_port_raw) if _port_raw else 8080
 
@@ -46,10 +59,10 @@ if not SUPER_ADMINS:
     raise RuntimeError("Configure SUPER_ADMIN_IDS nas variáveis de ambiente.")
 
 _queue_raw = os.environ.get("ATENDE_QUEUE_CHAT_ID", "").strip()
-QUEUE_CHAT_ID = int(_queue_raw) if _queue_raw else -5316431616
+DEFAULT_QUEUE_CHAT_ID = int(_queue_raw) if _queue_raw else -5316431616
 
 _log_raw = os.environ.get("ATENDE_LOG_CHAT_ID", "").strip()
-LOG_CHAT_ID = int(_log_raw) if _log_raw else QUEUE_CHAT_ID
+DEFAULT_LOG_CHAT_ID = int(_log_raw) if _log_raw else None
 
 
 def _esc(texto: str) -> str:
@@ -58,6 +71,119 @@ def _esc(texto: str) -> str:
 
 def _eh_superadmin(uid: int) -> bool:
     return uid in SUPER_ADMINS
+
+
+def _get_queue_chat_id() -> int:
+    salvo = obter_config_sac("queue_chat_id")
+    if salvo:
+        try:
+            return int(salvo)
+        except ValueError:
+            pass
+    return DEFAULT_QUEUE_CHAT_ID
+
+
+def _get_log_chat_id() -> int:
+    salvo = obter_config_sac("log_chat_id")
+    if salvo:
+        try:
+            return int(salvo)
+        except ValueError:
+            pass
+    return DEFAULT_LOG_CHAT_ID if DEFAULT_LOG_CHAT_ID else _get_queue_chat_id()
+
+
+def _deve_espelhar_no_grupo(categoria: str, midia_tipo: str) -> bool:
+    """Comprovantes de pagamento mostram tudo no grupo; nos demais assuntos, fotos/arquivos vão para o grupo."""
+    if categoria == "pagamentos":
+        return True
+    return midia_tipo != "text"
+
+
+async def _enviar_grupo_seguro(
+    bot,
+    chat_id: int,
+    text: str,
+    reply_markup=None,
+) -> bool:
+    """Envia mensagem no grupo tratando automaticamente migração de grupo -> supergrupo."""
+    try:
+        await bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            reply_markup=reply_markup,
+            parse_mode="HTML",
+        )
+        return True
+    except Exception as exc:
+        novo_id = getattr(exc, "new_chat_id", None)
+        if novo_id:
+            await asyncio.to_thread(salvar_config_sac, "queue_chat_id", str(novo_id))
+            try:
+                await bot.send_message(
+                    chat_id=novo_id,
+                    text=text,
+                    reply_markup=reply_markup,
+                    parse_mode="HTML",
+                )
+                return True
+            except Exception as exc2:
+                print(f"⚠️ Erro ao enviar após migração ({novo_id}): {exc2}", flush=True)
+                return False
+        print(f"⚠️ Falha ao enviar no grupo {chat_id}: {exc}", flush=True)
+        return False
+
+
+async def _notificar_equipe_fila(
+    bot,
+    ticket_id: int,
+    categoria: str,
+    apelido_cli: str,
+    user_cli: str,
+    cliente_id: int,
+    motivo: str = "novo",
+):
+    cat_label = CATEGORIAS_ATENDE.get(categoria, categoria)
+    aviso_pag = (
+        "\n💳 <i>Comprovante de pagamento: mensagens e anexos aparecem no grupo.</i>"
+        if categoria == "pagamentos"
+        else ""
+    )
+    titulo = (
+        f"🎫 <b>Novo ticket · Ecco-Atende #{ticket_id}</b>"
+        if motivo == "novo"
+        else f"🔄 <b>Ticket #{ticket_id} devolvido à fila</b>"
+    )
+    texto_gp = (
+        f"{titulo}\n\n"
+        f"📂 <b>Assunto:</b> {_esc(cat_label)}\n"
+        f"🫧 <b>Jogador:</b> {_esc(apelido_cli)} ({_esc(user_cli)}) · <code>{cliente_id}</code>"
+        f"{aviso_pag}\n"
+        "⏳ Aguardando atendente livre (1 por vez):"
+    )
+
+    queue_id = await asyncio.to_thread(_get_queue_chat_id)
+    ok_gp = await _enviar_grupo_seguro(bot, queue_id, texto_gp, reply_markup=_teclado_fila(ticket_id))
+
+    # Se falhar no grupo (ex.: ID antigo/bot fora do grupo), avisa os atendentes livres no PV
+    if not ok_gp:
+        equipe = await asyncio.to_thread(listar_atendentes_status)
+        for membro in equipe:
+            if not membro["ticket_ativo"] and membro["identificador"]:
+                try:
+                    await bot.send_message(
+                        chat_id=membro["user_id"],
+                        text=(
+                            f"{titulo}\n\n"
+                            f"📂 <b>Assunto:</b> {_esc(cat_label)}\n"
+                            f"🫧 <b>Jogador:</b> {_esc(apelido_cli)} ({_esc(user_cli)})\n"
+                            "⚠️ <i>(Aviso direto no PV porque o grupo de fila não respondeu)</i>"
+                        ),
+                        reply_markup=_teclado_fila(ticket_id),
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
 
 
 def _extrair_conteudo_mensagem(msg) -> tuple[str, str | None, str]:
@@ -86,28 +212,60 @@ async def _enviar_com_quote(
     file_id: str | None,
     conteudo: str,
     reply_markup=None,
-):
-    corpo = f"<blockquote>{quote_header}</blockquote>"
-    if conteudo:
-        corpo += f"\n{_esc(conteudo)}"
+) -> bool:
+    quote_block = f"<blockquote>{quote_header}</blockquote>"
+    texto_esc = _esc(conteudo) if conteudo else ""
+    corpo = f"{quote_block}\n{texto_esc}" if texto_esc else quote_block
 
-    if midia_tipo == "text":
-        await bot.send_message(chat_id=chat_id, text=corpo, parse_mode="HTML", reply_markup=reply_markup)
-    elif midia_tipo == "photo":
-        await bot.send_photo(chat_id=chat_id, photo=file_id, caption=corpo, parse_mode="HTML", reply_markup=reply_markup)
-    elif midia_tipo == "document":
-        await bot.send_document(chat_id=chat_id, document=file_id, caption=corpo, parse_mode="HTML", reply_markup=reply_markup)
-    elif midia_tipo == "animation":
-        await bot.send_animation(chat_id=chat_id, animation=file_id, caption=corpo, parse_mode="HTML", reply_markup=reply_markup)
-    elif midia_tipo == "video":
-        await bot.send_video(chat_id=chat_id, video=file_id, caption=corpo, parse_mode="HTML", reply_markup=reply_markup)
-    elif midia_tipo == "voice":
-        await bot.send_voice(chat_id=chat_id, voice=file_id, caption=corpo, parse_mode="HTML", reply_markup=reply_markup)
-    elif midia_tipo == "audio":
-        await bot.send_audio(chat_id=chat_id, audio=file_id, caption=corpo, parse_mode="HTML", reply_markup=reply_markup)
-    elif midia_tipo == "sticker":
-        await bot.send_message(chat_id=chat_id, text=corpo, parse_mode="HTML", reply_markup=reply_markup)
-        await bot.send_sticker(chat_id=chat_id, sticker=file_id)
+    async def _disparar(destino_id: int):
+        if midia_tipo == "text":
+            await bot.send_message(
+                chat_id=destino_id,
+                text=corpo[:4090],
+                parse_mode="HTML",
+                reply_markup=reply_markup,
+            )
+            return
+
+        if midia_tipo == "sticker":
+            await bot.send_message(chat_id=destino_id, text=quote_block, parse_mode="HTML", reply_markup=reply_markup)
+            await bot.send_sticker(chat_id=destino_id, sticker=file_id)
+            return
+
+        legenda_curta = len(corpo) <= 1000
+        caption_envio = corpo if legenda_curta else quote_block
+
+        if midia_tipo == "photo":
+            await bot.send_photo(chat_id=destino_id, photo=file_id, caption=caption_envio, parse_mode="HTML", reply_markup=reply_markup)
+        elif midia_tipo == "document":
+            await bot.send_document(chat_id=destino_id, document=file_id, caption=caption_envio, parse_mode="HTML", reply_markup=reply_markup)
+        elif midia_tipo == "animation":
+            await bot.send_animation(chat_id=destino_id, animation=file_id, caption=caption_envio, parse_mode="HTML", reply_markup=reply_markup)
+        elif midia_tipo == "video":
+            await bot.send_video(chat_id=destino_id, video=file_id, caption=caption_envio, parse_mode="HTML", reply_markup=reply_markup)
+        elif midia_tipo == "voice":
+            await bot.send_voice(chat_id=destino_id, voice=file_id, caption=caption_envio, parse_mode="HTML", reply_markup=reply_markup)
+        elif midia_tipo == "audio":
+            await bot.send_audio(chat_id=destino_id, audio=file_id, caption=caption_envio, parse_mode="HTML", reply_markup=reply_markup)
+
+        if not legenda_curta and texto_esc:
+            await bot.send_message(chat_id=destino_id, text=texto_esc[:4090], parse_mode="HTML")
+
+    try:
+        await _disparar(chat_id)
+        return True
+    except Exception as exc:
+        novo_id = getattr(exc, "new_chat_id", None)
+        if novo_id:
+            await asyncio.to_thread(salvar_config_sac, "queue_chat_id", str(novo_id))
+            try:
+                await _disparar(novo_id)
+                return True
+            except Exception as exc2:
+                print(f"⚠️ Falha após migração ({novo_id}): {exc2}", flush=True)
+                return False
+        print(f"⚠️ Falha ao enviar ({midia_tipo}) para {chat_id}: {exc}", flush=True)
+        return False
 
 
 def _teclado_atendente(ticket_id: int) -> InlineKeyboardMarkup:
@@ -115,7 +273,10 @@ def _teclado_atendente(ticket_id: int) -> InlineKeyboardMarkup:
         [
             InlineKeyboardButton("🔄 Transferir", callback_data=f"sac|transferir|{ticket_id}"),
             InlineKeyboardButton("✅ Encerrar ticket", callback_data=f"sac|fechar_ask|{ticket_id}"),
-        ]
+        ],
+        [
+            InlineKeyboardButton("📋 Fila de tickets", callback_data="sac|fila|todas"),
+        ],
     ])
 
 
@@ -129,6 +290,72 @@ def _teclado_fila(ticket_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(f"🎧 Aceitar ticket #{ticket_id}", callback_data=f"sac|aceitar|{ticket_id}")]
     ])
+
+
+async def _montar_painel_fila_pv(filtro: str = "todas", ocupado_com: int | None = None) -> tuple[str, InlineKeyboardMarkup]:
+    if filtro != "todas" and filtro not in CATEGORIAS_ATENDE:
+        filtro = "todas"
+
+    tickets = await asyncio.to_thread(listar_tickets_fila, filtro)
+    contagem = await asyncio.to_thread(contar_fila_por_categoria)
+    total_abertos = sum(contagem.values())
+
+    titulo_filtro = "Todos os assuntos" if filtro == "todas" else CATEGORIAS_ATENDE[filtro]
+    linhas = [
+        f"📋 <b>Fila Ecco-Atende · {_esc(titulo_filtro)}</b>",
+        f"⏳ Aguardando na fila agora: <b>{total_abertos}</b>",
+    ]
+    if ocupado_com:
+        linhas.append(f"🎧 <i>Você está atendendo o ticket #{ocupado_com} no momento.</i>")
+    linhas.append("")
+
+    if not tickets:
+        linhas.append("<i>Nenhum ticket aberto ou em atendimento neste filtro.</i>")
+    else:
+        for t in tickets[:12]:
+            cat_curta = CATEGORIAS_CURTAS.get(t["categoria"], t["categoria"])
+            hora = t["criado_em"].astimezone(TZ_ATENDE).strftime("%H:%M")
+            if t["status"] == "aberto":
+                status_str = "🟡 Na fila"
+            else:
+                status_str = f"🟢 Com {_esc(t['atendente_identificador'] or 'equipe')}"
+            linhas.append(
+                f"• <b>#{t['id']}</b> · {cat_curta} · <b>{_esc(t['apelido_cli'])}</b> ({hora}) — {status_str}"
+            )
+
+    # Linha 1 de filtros: Todas + primeiras categorias
+    def _lbl_filtro(chave: str, base: str) -> str:
+        marca = "✓ " if filtro == chave else ""
+        if chave == "todas":
+            return f"{marca}{base} ({total_abertos})"
+        qtd = contagem.get(chave, 0)
+        return f"{marca}{base} ({qtd})" if qtd else f"{marca}{base}"
+
+    botoes = [
+        [
+            InlineKeyboardButton(_lbl_filtro("todas", "🌐 Todas"), callback_data="sac|fila|todas"),
+            InlineKeyboardButton(_lbl_filtro("sac", "🫧 SAC"), callback_data="sac|fila|sac"),
+            InlineKeyboardButton(_lbl_filtro("pagamentos", "💳 Pagto"), callback_data="sac|fila|pagamentos"),
+        ],
+        [
+            InlineKeyboardButton(_lbl_filtro("denuncia", "🛡️ Denúncia"), callback_data="sac|fila|denuncia"),
+            InlineKeyboardButton(_lbl_filtro("sugestao", "💡 Sugestão"), callback_data="sac|fila|sugestao"),
+        ],
+    ]
+
+    # Botões diretos para inspecionar/assumir cada ticket da lista no PV
+    for t in tickets[:8]:
+        cat_curta = CATEGORIAS_CURTAS.get(t["categoria"], t["categoria"])
+        icone = "🟡" if t["status"] == "aberto" else "🟢"
+        botoes.append([
+            InlineKeyboardButton(
+                f"{icone} #{t['id']} · {cat_curta} · {t['apelido_cli'][:18]}",
+                callback_data=f"sac|ver_tk|{t['id']}|{filtro}",
+            )
+        ])
+
+    botoes.append([InlineKeyboardButton("🔄 Atualizar lista", callback_data=f"sac|fila|{filtro}")])
+    return "\n".join(linhas), InlineKeyboardMarkup(botoes)
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -162,11 +389,25 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
+        contagem = await asyncio.to_thread(contar_fila_por_categoria)
+        total_abertos = sum(contagem.values())
         await msg.reply_text(
             f"💠 <b>Ecco-Atende · {_esc(atd['identificador'])}</b>\n\n"
-            "Você está livre no momento. Quando um jogador abrir chamado no grupo da equipe, "
-            "toque em <b>Aceitar ticket</b> para atendê-lo aqui no privado (1 por vez).\n\n"
-            "• <code>/identificador NovoApelido</code> — alterar seu nome anônimo",
+            f"Você está livre no momento. Há <b>{total_abertos}</b> ticket(s) aguardando na fila.\n"
+            "Use os atalhos abaixo para filtrar por assunto e assumir direto pelo PV (1 por vez):\n\n"
+            "• <code>/fila</code> — abrir painel de tickets e filtros\n"
+            "• <code>/identificador NovoApelido</code> — alterar apelido anônimo",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton(f"📋 Ver fila de tickets ({total_abertos})", callback_data="sac|fila|todas")],
+                [
+                    InlineKeyboardButton(f"🫧 SAC ({contagem['sac']})", callback_data="sac|fila|sac"),
+                    InlineKeyboardButton(f"💳 Pagamentos ({contagem['pagamentos']})", callback_data="sac|fila|pagamentos"),
+                ],
+                [
+                    InlineKeyboardButton(f"🛡️ Denúncias ({contagem['denuncia']})", callback_data="sac|fila|denuncia"),
+                    InlineKeyboardButton(f"💡 Sugestões ({contagem['sugestao']})", callback_data="sac|fila|sugestao"),
+                ],
+            ]),
             parse_mode="HTML",
         )
         return
@@ -190,10 +431,94 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [InlineKeyboardButton(label, callback_data=f"sac|abrir|{chave}")]
         for chave, label in CATEGORIAS_ATENDE.items()
     ]
+    rascunhos = context.user_data.get("rascunhos_ticket") or []
+    aviso_rascunho = (
+        f"\n\n📎 <i>Sua mensagem/anexo ({len(rascunhos)}) já está pronta e será enviada assim que você escolher o assunto.</i>"
+        if rascunhos
+        else ""
+    )
     await msg.reply_text(
         "🫧 <b>Ecco-Atende · Central do Ecco-Mix Trick</b>\n\n"
-        "Escolha abaixo o assunto do seu atendimento para abrir um ticket:",
+        "Escolha abaixo o assunto do seu atendimento para abrir um ticket:"
+        f"{aviso_rascunho}",
         reply_markup=InlineKeyboardMarkup(botoes),
+        parse_mode="HTML",
+    )
+
+
+async def cmd_fila(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Atalho /fila (e /tickets) para a equipe ver e filtrar tickets no PV."""
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not msg:
+        return
+
+    atd = await asyncio.to_thread(obter_atendente, user.id)
+    if not atd and not _eh_superadmin(user.id):
+        return
+
+    filtro = "todas"
+    if context.args:
+        arg = context.args[0].lower().strip()
+        mapa_arg = {
+            "sac": "sac",
+            "duvida": "sac",
+            "duvidas": "sac",
+            "pag": "pagamentos",
+            "pagto": "pagamentos",
+            "pagamento": "pagamentos",
+            "pagamentos": "pagamentos",
+            "comprovante": "pagamentos",
+            "denuncia": "denuncia",
+            "denuncias": "denuncia",
+            "sugestao": "sugestao",
+            "sugestoes": "sugestao",
+        }
+        filtro = mapa_arg.get(arg, "todas")
+
+    tk_ativo = await asyncio.to_thread(obter_ticket_atendente, user.id)
+    texto, markup = await _montar_painel_fila_pv(filtro, tk_ativo["id"] if tk_ativo else None)
+
+    if msg.chat.type != "private":
+        try:
+            await context.bot.send_message(chat_id=user.id, text=texto, reply_markup=markup, parse_mode="HTML")
+            await msg.reply_text("📩 Enviei o painel da fila e filtros no seu privado!")
+        except Exception:
+            await msg.reply_text("⚠️ Abra o privado do bot e envie /start primeiro.")
+        return
+
+    await msg.reply_text(texto, reply_markup=markup, parse_mode="HTML")
+
+
+async def cmd_setgrupo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Define o grupo atual (ou ID informado) como grupo oficial de notificações/fila."""
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not msg or not _eh_superadmin(user.id):
+        return
+
+    if msg.chat.type in ("group", "supergroup"):
+        novo_id = msg.chat.id
+        await asyncio.to_thread(salvar_config_sac, "queue_chat_id", str(novo_id))
+        await msg.reply_text(
+            f"✅ Este grupo (<code>{novo_id}</code>) foi salvo como o grupo oficial do <b>Ecco-Atende</b>!",
+            parse_mode="HTML",
+        )
+        return
+
+    if context.args and re.fullmatch(r"-?\d+", context.args[0].strip()):
+        novo_id = int(context.args[0].strip())
+        await asyncio.to_thread(salvar_config_sac, "queue_chat_id", str(novo_id))
+        await msg.reply_text(
+            f"✅ Grupo da fila atualizado para <code>{novo_id}</code>.",
+            parse_mode="HTML",
+        )
+        return
+
+    atual = await asyncio.to_thread(_get_queue_chat_id)
+    await msg.reply_text(
+        f"Grupo atual configurado: <code>{atual}</code>\n\n"
+        "Envie <code>/setgrupo</code> dentro do grupo da equipe ou use <code>/setgrupo -100...</code> no privado.",
         parse_mode="HTML",
     )
 
@@ -222,7 +547,7 @@ async def cmd_addatende(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 text=(
                     f"🎉 <b>Parabéns! Você foi reativado na equipe do Ecco-Atende!</b>\n\n"
                     f"Seu identificador anônimo atual é <b>{_esc(ident)}</b>. "
-                    "Se quiser trocar, use <code>/identificador NovoNome</code>."
+                    "Use <code>/fila</code> para ver os tickets ou <code>/identificador NovoNome</code> para trocar."
                 ),
                 parse_mode="HTML",
             )
@@ -326,25 +651,117 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         ticket_id = tk["id"]
         cat_label = CATEGORIAS_ATENDE[cat]
+        rascunhos = context.user_data.pop("rascunhos_ticket", [])
+        context.user_data.pop("avisado_fila_ticket", None)
+
         await q.answer("Ticket aberto!")
+        extra_enviado = (
+            "\n✅ Sua mensagem/anexo anterior já foi anexado ao chamado."
+            if rascunhos
+            else ""
+        )
         await q.edit_message_text(
             f"🫧 <b>Ticket #{ticket_id} aberto!</b>\n"
-            f"📂 Assunto: <b>{_esc(cat_label)}</b>\n\n"
-            "Já pode escrever sua mensagem ou enviar comprovantes/prints aqui mesmo. "
+            f"📂 Assunto: <b>{_esc(cat_label)}</b>{extra_enviado}\n\n"
+            "Pode enviar suas mensagens, comprovantes ou prints aqui mesmo. "
             "Assim que alguém da equipe assumir, você será respondido neste chat.",
             reply_markup=_teclado_cliente(ticket_id),
             parse_mode="HTML",
         )
 
-        await context.bot.send_message(
-            chat_id=QUEUE_CHAT_ID,
-            text=(
-                f"🎫 <b>Novo ticket · Ecco-Atende #{ticket_id}</b>\n\n"
-                f"📂 <b>Assunto:</b> {_esc(cat_label)}\n"
-                f"🫧 <b>Jogador:</b> {_esc(apelido_cli)} ({_esc(user_cli)}) · <code>{uid}</code>\n"
-                "⏳ Aguardando atendente livre (1 por vez):"
-            ),
-            reply_markup=_teclado_fila(ticket_id),
+        await _notificar_equipe_fila(
+            context.bot,
+            ticket_id,
+            cat,
+            apelido_cli,
+            user_cli,
+            uid,
+            motivo="novo",
+        )
+
+        queue_id = await asyncio.to_thread(_get_queue_chat_id)
+        for item in rascunhos:
+            await asyncio.to_thread(
+                registrar_mensagem_sac,
+                ticket_id,
+                "cliente",
+                uid,
+                f"{apelido_cli} ({user_cli})",
+                item["conteudo"],
+                item["midia_tipo"],
+                item["file_id"],
+            )
+            if _deve_espelhar_no_grupo(cat, item["midia_tipo"]):
+                gp_header = f"🎫 <b>#{ticket_id}</b> · {_esc(cat_label)}\n🫧 <b>{_esc(apelido_cli)}</b> · {_esc(user_cli)}"
+                await _enviar_com_quote(
+                    context.bot,
+                    queue_id,
+                    gp_header,
+                    item["midia_tipo"],
+                    item["file_id"],
+                    item["conteudo"],
+                )
+        return
+
+    if acao == "fila":
+        atd = await asyncio.to_thread(obter_atendente, uid)
+        if not atd and not _eh_superadmin(uid):
+            await q.answer("Apenas a equipe Ecco-Atende pode acessar a fila.", show_alert=True)
+            return
+        filtro = partes[2] if len(partes) > 2 else "todas"
+        tk_ativo = await asyncio.to_thread(obter_ticket_atendente, uid)
+        texto, markup = await _montar_painel_fila_pv(filtro, tk_ativo["id"] if tk_ativo else None)
+        await q.answer()
+        try:
+            await q.edit_message_text(texto, reply_markup=markup, parse_mode="HTML")
+        except Exception:
+            pass
+        return
+
+    if acao == "ver_tk":
+        atd = await asyncio.to_thread(obter_atendente, uid)
+        if not atd and not _eh_superadmin(uid):
+            await q.answer("Apenas a equipe Ecco-Atende.", show_alert=True)
+            return
+        ticket_id = int(partes[2])
+        filtro = partes[3] if len(partes) > 3 else "todas"
+        tk = await asyncio.to_thread(obter_ticket_por_id, ticket_id)
+        if not tk or tk["status"] == "fechado":
+            await q.answer("Esse ticket já foi encerrado.", show_alert=True)
+            return
+
+        cat_label = CATEGORIAS_ATENDE.get(tk["categoria"], tk["categoria"])
+        hora = tk["criado_em"].astimezone(TZ_ATENDE).strftime("%d/%m %H:%M")
+        historico = await asyncio.to_thread(listar_mensagens_ticket, ticket_id, 6)
+        previa_linhas = []
+        for m in historico:
+            if m["autor_tipo"] == "sistema":
+                continue
+            quem = tk["apelido_cli"] if m["autor_tipo"] == "cliente" else m["autor_nome"]
+            txt = m["conteudo"] or f"[{m['midia_tipo']}]"
+            previa_linhas.append(f"• <b>{_esc(quem)}:</b> {_esc(txt[:140])}")
+        bloco_previa = "\n".join(previa_linhas) if previa_linhas else "<i>Jogador ainda não enviou mensagem.</i>"
+
+        status_desc = (
+            "🟡 <b>Aguardando atendente</b>"
+            if tk["status"] == "aberto"
+            else f"🟢 <b>Em atendimento com {_esc(tk['atendente_identificador'] or 'equipe')}</b>"
+        )
+
+        botoes = []
+        if tk["status"] == "aberto":
+            botoes.append([InlineKeyboardButton(f"🎧 Assumir ticket #{ticket_id}", callback_data=f"sac|aceitar|{ticket_id}")])
+        botoes.append([InlineKeyboardButton("🔙 Voltar para a fila", callback_data=f"sac|fila|{filtro}")])
+
+        await q.answer()
+        await q.edit_message_text(
+            f"🎫 <b>Detalhes do Ticket #{ticket_id}</b>\n\n"
+            f"📂 <b>Assunto:</b> {_esc(cat_label)}\n"
+            f"🫧 <b>Jogador:</b> {_esc(tk['apelido_cli'])} ({_esc(tk['user_cli'])}) · <code>{tk['cliente_id']}</code>\n"
+            f"🕒 <b>Aberto em:</b> {hora}\n"
+            f"📌 <b>Status:</b> {status_desc}\n\n"
+            f"<blockquote>💬 <b>Prévia da conversa:</b>\n{bloco_previa}</blockquote>",
+            reply_markup=InlineKeyboardMarkup(botoes),
             parse_mode="HTML",
         )
         return
@@ -356,33 +773,55 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.answer(erro, show_alert=True)
             return
 
-        await q.answer("Ticket assumido! Confira seu privado.")
+        await q.answer("Ticket assumido!")
         apelido_cli, user_cli = await asyncio.to_thread(obter_perfil_jogador_ecco, tk["cliente_id"])
         cat_label = CATEGORIAS_ATENDE.get(tk["categoria"], tk["categoria"])
 
-        try:
-            await q.edit_message_text(
-                f"✅ <b>Ticket #{ticket_id} em atendimento</b>\n\n"
-                f"📂 <b>Assunto:</b> {_esc(cat_label)}\n"
-                f"🫧 <b>Jogador:</b> {_esc(apelido_cli)} ({_esc(user_cli)})\n"
-                f"💠 <b>Atendente:</b> {_esc(tk['identificador'])}",
+        eh_privado = bool(q.message and q.message.chat and q.message.chat.type == "private")
+        if eh_privado:
+            try:
+                await q.edit_message_text(
+                    f"🎧 <b>Você assumiu o ticket #{ticket_id}</b>\n\n"
+                    f"📂 <b>Assunto:</b> {_esc(cat_label)}\n"
+                    f"🫧 <b>Jogador:</b> {_esc(apelido_cli)} ({_esc(user_cli)}) · <code>{tk['cliente_id']}</code>\n\n"
+                    "Tudo o que você digitar aqui vai direto para o jogador com o identificador "
+                    f"<b>{_esc(tk['identificador'])}</b>.",
+                    reply_markup=_teclado_atendente(ticket_id),
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+
+            queue_id = await asyncio.to_thread(_get_queue_chat_id)
+            await _enviar_grupo_seguro(
+                context.bot,
+                queue_id,
+                f"✅ <b>Ticket #{ticket_id}</b> ({_esc(cat_label)}) assumido no PV por <b>{_esc(tk['identificador'])}</b>.",
+            )
+        else:
+            try:
+                await q.edit_message_text(
+                    f"✅ <b>Ticket #{ticket_id} em atendimento</b>\n\n"
+                    f"📂 <b>Assunto:</b> {_esc(cat_label)}\n"
+                    f"🫧 <b>Jogador:</b> {_esc(apelido_cli)} ({_esc(user_cli)})\n"
+                    f"💠 <b>Atendente:</b> {_esc(tk['identificador'])}",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+
+            await context.bot.send_message(
+                chat_id=uid,
+                text=(
+                    f"🎧 <b>Você assumiu o ticket #{ticket_id}</b>\n\n"
+                    f"📂 <b>Assunto:</b> {_esc(cat_label)}\n"
+                    f"🫧 <b>Jogador:</b> {_esc(apelido_cli)} ({_esc(user_cli)}) · <code>{tk['cliente_id']}</code>\n\n"
+                    "Tudo o que você digitar aqui vai direto para o jogador com o identificador "
+                    f"<b>{_esc(tk['identificador'])}</b>."
+                ),
+                reply_markup=_teclado_atendente(ticket_id),
                 parse_mode="HTML",
             )
-        except Exception:
-            pass
-
-        await context.bot.send_message(
-            chat_id=uid,
-            text=(
-                f"🎧 <b>Você assumiu o ticket #{ticket_id}</b>\n\n"
-                f"📂 <b>Assunto:</b> {_esc(cat_label)}\n"
-                f"🫧 <b>Jogador:</b> {_esc(apelido_cli)} ({_esc(user_cli)}) · <code>{tk['cliente_id']}</code>\n\n"
-                "Tudo o que você digitar aqui vai direto para o jogador com o identificador "
-                f"<b>{_esc(tk['identificador'])}</b>."
-            ),
-            reply_markup=_teclado_atendente(ticket_id),
-            parse_mode="HTML",
-        )
 
         historico = await asyncio.to_thread(listar_mensagens_ticket, ticket_id)
         for m in historico:
@@ -452,15 +891,14 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if destino_id is None:
             await q.edit_message_text(f"📥 Ticket <b>#{ticket_id}</b> devolvido para a fila. Você está livre novamente.", parse_mode="HTML")
-            await context.bot.send_message(
-                chat_id=QUEUE_CHAT_ID,
-                text=(
-                    f"🔄 <b>Ticket #{ticket_id} devolvido à fila</b>\n\n"
-                    f"📂 <b>Assunto:</b> {_esc(cat_label)}\n"
-                    f"🫧 <b>Jogador:</b> {_esc(apelido_cli)} ({_esc(user_cli)})"
-                ),
-                reply_markup=_teclado_fila(ticket_id),
-                parse_mode="HTML",
+            await _notificar_equipe_fila(
+                context.bot,
+                ticket_id,
+                res["categoria"],
+                apelido_cli,
+                user_cli,
+                res["cliente_id"],
+                motivo="devolvido",
             )
             try:
                 await context.bot.send_message(
@@ -585,9 +1023,10 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 pass
 
+        log_id = await asyncio.to_thread(_get_log_chat_id)
         try:
             await context.bot.send_document(
-                chat_id=LOG_CHAT_ID,
+                chat_id=log_id,
                 document=txt_buf,
                 filename=nome_arq,
                 caption=(
@@ -604,6 +1043,16 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if acao == "noop":
         await q.answer("Este atendente já está em outro atendimento no momento.", show_alert=True)
+
+
+async def handler_migracao_grupo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Atualiza automaticamente o ID do grupo no banco se o Telegram migrar o grupo para supergrupo."""
+    msg = update.effective_message
+    if not msg:
+        return
+    if msg.migrate_to_chat_id:
+        await asyncio.to_thread(salvar_config_sac, "queue_chat_id", str(msg.migrate_to_chat_id))
+        print(f"ℹ️ Grupo migrado para supergrupo: {msg.migrate_to_chat_id}", flush=True)
 
 
 async def handler_mensagem_privada(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -627,16 +1076,22 @@ async def handler_mensagem_privada(update: Update, context: ContextTypes.DEFAULT
             context.user_data.pop("aguardando_identificador", None)
             await msg.reply_text(
                 f"✅ Perfeito! Seu identificador anônimo agora é <b>{_esc(info)}</b>.\n\n"
-                "Você já pode aceitar tickets no grupo da equipe (1 por vez).",
+                "Use <code>/fila</code> a qualquer momento para ver e filtrar os tickets no privado.",
                 parse_mode="HTML",
             )
             return
 
         tk_ativo = await asyncio.to_thread(obter_ticket_atendente, user.id)
         if not tk_ativo:
+            contagem = await asyncio.to_thread(contar_fila_por_categoria)
+            total_abertos = sum(contagem.values())
             await msg.reply_text(
-                "🫧 Você não está com nenhum ticket ativo agora. "
-                "Aceite um chamado no grupo da equipe para responder."
+                f"🫧 Você não está com nenhum ticket ativo agora (<b>{total_abertos}</b> na fila).\n"
+                "Toque abaixo para abrir a fila e filtrar por assunto:",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton(f"📋 Abrir fila de tickets ({total_abertos})", callback_data="sac|fila|todas")]
+                ]),
+                parse_mode="HTML",
             )
             return
 
@@ -652,16 +1107,28 @@ async def handler_mensagem_privada(update: Update, context: ContextTypes.DEFAULT
             file_id,
         )
         header = f"💠 <b>{_esc(atd['identificador'])}</b> · Ecco-Atende"
-        try:
-            await _enviar_com_quote(context.bot, tk_ativo["cliente_id"], header, midia_tipo, file_id, conteudo)
-        except Exception:
+        enviado = await _enviar_com_quote(
+            context.bot, tk_ativo["cliente_id"], header, midia_tipo, file_id, conteudo
+        )
+        if not enviado:
             await msg.reply_text("⚠️ Não foi possível entregar ao jogador (ele pode ter bloqueado o bot).")
+
+        if tk_ativo["categoria"] == "pagamentos":
+            queue_id = await asyncio.to_thread(_get_queue_chat_id)
+            apelido_cli, _ = await asyncio.to_thread(obter_perfil_jogador_ecco, tk_ativo["cliente_id"])
+            gp_header = f"💳 <b>Ticket #{tk_ativo['id']}</b> · 💠 <b>{_esc(atd['identificador'])}</b> → {_esc(apelido_cli)}"
+            await _enviar_com_quote(context.bot, queue_id, gp_header, midia_tipo, file_id, conteudo)
         return
 
     # 2. Jogador
     tk_cli = await asyncio.to_thread(obter_ticket_cliente, user.id)
     if not tk_cli:
-        await cmd_start(update, context)
+        midia_tipo, file_id, conteudo = _extrair_conteudo_mensagem(msg)
+        rascunhos = context.user_data.setdefault("rascunhos_ticket", [])
+        if len(rascunhos) < 10:
+            rascunhos.append({"midia_tipo": midia_tipo, "file_id": file_id, "conteudo": conteudo})
+        if len(rascunhos) == 1:
+            await cmd_start(update, context)
         return
 
     apelido_cli, user_cli = await asyncio.to_thread(
@@ -679,17 +1146,23 @@ async def handler_mensagem_privada(update: Update, context: ContextTypes.DEFAULT
         file_id,
     )
 
+    if _deve_espelhar_no_grupo(tk_cli["categoria"], midia_tipo):
+        queue_id = await asyncio.to_thread(_get_queue_chat_id)
+        cat_label = CATEGORIAS_ATENDE.get(tk_cli["categoria"], tk_cli["categoria"])
+        gp_header = f"🎫 <b>#{tk_cli['id']}</b> · {_esc(cat_label)}\n🫧 <b>{_esc(apelido_cli)}</b> · {_esc(user_cli)}"
+        await _enviar_com_quote(context.bot, queue_id, gp_header, midia_tipo, file_id, conteudo)
+
     if tk_cli["status"] == "em_atendimento" and tk_cli["atendente_id"]:
         header = f"🫧 <b>{_esc(apelido_cli)}</b> · {_esc(user_cli)}"
-        try:
-            await _enviar_com_quote(context.bot, tk_cli["atendente_id"], header, midia_tipo, file_id, conteudo)
-        except Exception:
-            pass
+        await _enviar_com_quote(context.bot, tk_cli["atendente_id"], header, midia_tipo, file_id, conteudo)
     else:
-        await msg.reply_text(
-            f"📩 Mensagem salva no ticket <b>#{tk_cli['id']}</b>. Assim que um atendente assumir, ele verá tudo.",
-            parse_mode="HTML",
-        )
+        if context.user_data.get("avisado_fila_ticket") != tk_cli["id"]:
+            context.user_data["avisado_fila_ticket"] = tk_cli["id"]
+            await msg.reply_text(
+                f"📩 Recebido no ticket <b>#{tk_cli['id']}</b>! Pode enviar mais mensagens ou prints se precisar; "
+                "assim que alguém da equipe assumir, você será respondido por aqui.",
+                parse_mode="HTML",
+            )
 
 
 async def main():
@@ -702,11 +1175,14 @@ async def main():
     )
 
     app.add_handler(CommandHandler(["start", "suporte", "ticket", "atendimento"], cmd_start))
+    app.add_handler(CommandHandler(["fila", "tickets"], cmd_fila))
+    app.add_handler(CommandHandler("setgrupo", cmd_setgrupo))
     app.add_handler(CommandHandler(["addatende", "addsac"], cmd_addatende))
     app.add_handler(CommandHandler(["rematende", "remsac"], cmd_rematende))
     app.add_handler(CommandHandler(["veratendentes", "versac"], cmd_veratendentes))
     app.add_handler(CommandHandler("identificador", cmd_identificador))
     app.add_handler(CallbackQueryHandler(callback_sac, pattern=r"^sac\|"))
+    app.add_handler(MessageHandler(filters.StatusUpdate.MIGRATE, handler_migracao_grupo))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, handler_mensagem_privada))
 
     async def handle_webhook(request):
@@ -735,6 +1211,7 @@ async def main():
     await app.start()
     await app.bot.set_my_commands([
         BotCommand("start", "Abrir central de atendimento"),
+        BotCommand("fila", "Ver e filtrar tickets abertos (equipe)"),
         BotCommand("identificador", "Alterar apelido anônimo (equipe)"),
     ])
     await app.bot.set_webhook(url=f"{WEBHOOK_URL}/webhook", allowed_updates=Update.ALL_TYPES)
