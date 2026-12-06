@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import html
+import io
 import mimetypes
 import os
 import re
@@ -97,14 +98,49 @@ def _get_queue_chat_id() -> int:
     return DEFAULT_QUEUE_CHAT_ID
 
 
-def _get_log_chat_id() -> int:
+def _get_log_chat_id() -> int | None:
+    """Retorna um chat de log separado apenas se for genuinamente diferente do grupo principal."""
+    queue_id = _get_queue_chat_id()
     salvo = obter_config_sac("log_chat_id")
+    candidato = None
     if salvo:
         try:
-            return int(salvo)
+            candidato = int(salvo)
         except ValueError:
-            pass
-    return DEFAULT_LOG_CHAT_ID if DEFAULT_LOG_CHAT_ID else _get_queue_chat_id()
+            candidato = None
+    elif DEFAULT_LOG_CHAT_ID:
+        candidato = DEFAULT_LOG_CHAT_ID
+
+    if not candidato or candidato in (queue_id, DEFAULT_QUEUE_CHAT_ID):
+        return None
+    return candidato
+
+
+def _get_separator_sticker_id() -> str | None:
+    val = obter_config_sac("separator_sticker_id")
+    return val.strip() if val and val.strip() else None
+
+
+async def _enviar_sticker_separador(bot, chat_id: int) -> int:
+    """Envia o sticker separador configurado antes de um novo bloco de mensagem no grupo.
+    Retorna o chat_id efetivo (atualizado se o grupo migrou para supergrupo)."""
+    sticker_id = await asyncio.to_thread(_get_separator_sticker_id)
+    if not sticker_id:
+        return chat_id
+    try:
+        await bot.send_sticker(chat_id=chat_id, sticker=sticker_id)
+        return chat_id
+    except Exception as exc:
+        novo_id = getattr(exc, "new_chat_id", None)
+        if novo_id:
+            await asyncio.to_thread(salvar_config_sac, "queue_chat_id", str(novo_id))
+            try:
+                await bot.send_sticker(chat_id=novo_id, sticker=sticker_id)
+            except Exception as exc2:
+                print(f"⚠️ Falha ao enviar sticker separador após migração ({novo_id}): {exc2}", flush=True)
+            return novo_id
+        print(f"⚠️ Falha ao enviar sticker separador em {chat_id}: {exc}", flush=True)
+        return chat_id
 
 
 async def _enviar_grupo_seguro(
@@ -112,11 +148,16 @@ async def _enviar_grupo_seguro(
     chat_id: int,
     text: str,
     reply_markup=None,
+    com_separador: bool = False,
 ) -> Message | None:
-    """Envia mensagem no grupo tratando automaticamente migração de grupo -> supergrupo."""
+    """Envia mensagem no grupo tratando migração de supergrupo e, opcionalmente, o sticker separador antes."""
+    destino_id = chat_id
+    if com_separador:
+        destino_id = await _enviar_sticker_separador(bot, destino_id)
+
     try:
         return await bot.send_message(
-            chat_id=chat_id,
+            chat_id=destino_id,
             text=text,
             reply_markup=reply_markup,
             parse_mode="HTML",
@@ -135,7 +176,7 @@ async def _enviar_grupo_seguro(
             except Exception as exc2:
                 print(f"⚠️ Erro ao enviar após migração ({novo_id}): {exc2}", flush=True)
                 return None
-        print(f"⚠️ Falha ao enviar no grupo {chat_id}: {exc}", flush=True)
+        print(f"⚠️ Falha ao enviar no grupo {destino_id}: {exc}", flush=True)
         return None
 
 
@@ -146,14 +187,16 @@ async def _enviar_doc_grupo_seguro(
     filename: str,
     caption: str,
     reply_to_message_id: int | None = None,
+    chats_ja_enviados: set[int] | None = None,
 ) -> Message | None:
-    """Envia documento no grupo com tratamento de supergrupo e recriação limpa de BytesIO."""
-    import io
+    """Envia documento no grupo evitando duplicação em caso de migração de grupo -> supergrupo."""
+    if chats_ja_enviados and chat_id in chats_ja_enviados:
+        return None
 
     async def _disparar(destino_id: int, reply_id: int | None) -> Message:
         buf = io.BytesIO(file_bytes)
         buf.name = filename
-        return await bot.send_document(
+        sent = await bot.send_document(
             chat_id=destino_id,
             document=buf,
             filename=filename,
@@ -161,6 +204,9 @@ async def _enviar_doc_grupo_seguro(
             parse_mode="HTML",
             reply_to_message_id=reply_id,
         )
+        if chats_ja_enviados is not None:
+            chats_ja_enviados.add(destino_id)
+        return sent
 
     try:
         return await _disparar(chat_id, reply_to_message_id)
@@ -168,6 +214,8 @@ async def _enviar_doc_grupo_seguro(
         novo_id = getattr(exc, "new_chat_id", None)
         if novo_id:
             await asyncio.to_thread(salvar_config_sac, "queue_chat_id", str(novo_id))
+            if chats_ja_enviados and novo_id in chats_ja_enviados:
+                return None
             try:
                 return await _disparar(novo_id, None)
             except Exception as exc2:
@@ -206,7 +254,13 @@ async def _notificar_equipe_fila(
     )
 
     queue_id = await asyncio.to_thread(_get_queue_chat_id)
-    sent_gp = await _enviar_grupo_seguro(bot, queue_id, texto_gp, reply_markup=_teclado_fila(ticket_id))
+    sent_gp = await _enviar_grupo_seguro(
+        bot,
+        queue_id,
+        texto_gp,
+        reply_markup=_teclado_fila(ticket_id),
+        com_separador=True,
+    )
 
     if sent_gp:
         await asyncio.to_thread(salvar_msg_fila_ticket, ticket_id, sent_gp.chat.id, sent_gp.message_id)
@@ -618,6 +672,59 @@ async def cmd_setgrupo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def cmd_setsticker(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Configura o sticker separatório entre mensagens/blocos no grupo."""
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not msg or not _eh_superadmin(user.id):
+        return
+
+    if msg.reply_to_message and msg.reply_to_message.sticker:
+        fid = msg.reply_to_message.sticker.file_id
+        await asyncio.to_thread(salvar_config_sac, "separator_sticker_id", fid)
+        context.user_data.pop("aguardando_sticker_separador", None)
+        await msg.reply_text(
+            "✅ <b>Sticker separatório configurado com sucesso!</b>\n"
+            "Ele será enviado no grupo antes de cada novo ticket ou encerramento.",
+            parse_mode="HTML",
+        )
+        return
+
+    if msg.chat.type == "private":
+        context.user_data["aguardando_sticker_separador"] = True
+        atual = await asyncio.to_thread(_get_separator_sticker_id)
+        status_atual = (
+            "<i>(Já existe um sticker ativo no momento; o novo vai substituí-lo.)</i>\n\n"
+            if atual
+            else ""
+        )
+        await msg.reply_text(
+            f"💠 <b>Configurar Sticker Separatório</b>\n\n{status_atual}"
+            "Envie agora o <b>sticker</b> que você quer usar para separar as mensagens no grupo "
+            "(ou envie <code>cancelar</code>).\n\n"
+            "💡 <i>Dica: você também pode responder qualquer sticker com <code>/setsticker</code> ou usar <code>/remsticker</code> para remover.</i>",
+            parse_mode="HTML",
+        )
+        return
+
+    await msg.reply_text(
+        "Responda ao sticker desejado com <code>/setsticker</code> ou envie <code>/setsticker</code> no meu privado.",
+        parse_mode="HTML",
+    )
+
+
+async def cmd_remsticker(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Remove o sticker separatório do grupo."""
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not msg or not _eh_superadmin(user.id):
+        return
+
+    await asyncio.to_thread(salvar_config_sac, "separator_sticker_id", "")
+    context.user_data.pop("aguardando_sticker_separador", None)
+    await msg.reply_text("✅ Sticker separatório removido.")
+
+
 async def cmd_addatende(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     msg = update.effective_message
@@ -898,6 +1005,7 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         context.bot,
                         queue_id,
                         f"✅ <b>Ticket #{ticket_id}</b> ({_esc(cat_label)}) assumido no PV por <b>{_esc(tk['identificador'])}</b>.",
+                        com_separador=True,
                     )
             else:
                 queue_id = await asyncio.to_thread(_get_queue_chat_id)
@@ -905,6 +1013,7 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     context.bot,
                     queue_id,
                     f"✅ <b>Ticket #{ticket_id}</b> ({_esc(cat_label)}) assumido no PV por <b>{_esc(tk['identificador'])}</b>.",
+                    com_separador=True,
                 )
         else:
             try:
@@ -1144,7 +1253,7 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
         criado_fmt = info["criado_em"].astimezone(TZ_ATENDE).strftime("%d/%m/%Y %H:%M")
         fechado_fmt = info["fechado_em"].astimezone(TZ_ATENDE).strftime("%d/%m/%Y %H:%M")
 
-        # 1. Atualiza o card original no grupo (se existir) para constar como concluído
+        # 1. Atualiza o card original no grupo (sem sticker, pois é edição in-place)
         if info.get("queue_chat_id") and info.get("queue_msg_id"):
             try:
                 await context.bot.edit_message_text(
@@ -1162,7 +1271,7 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 pass
 
-        # 2. Baixa todas as imagens/anexos do atendimento e gera o arquivo completo com o nome do ticket
+        # 2. Baixa todas as imagens/anexos e monta o arquivo HTML único
         midias_embutidas = await _baixar_midias_para_arquivo(context.bot, mensagens)
         arq_buf = await asyncio.to_thread(
             montar_html_arquivo_ticket, info, mensagens, midias_embutidas
@@ -1176,7 +1285,7 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if m["autor_tipo"] != "sistema" and m["midia_tipo"] != "text"
         )
 
-        # 3. Envia no grupo a confirmação de atendimento concluído + o arquivo logo em seguida
+        # 3. Envia: [sticker separatório] -> [Atendimento Concluído] -> [Arquivo HTML sem sticker entre eles]
         queue_id = await asyncio.to_thread(_get_queue_chat_id)
         texto_concluido = (
             f"🏁 <b>Atendimento Concluído · Ticket #{ticket_id:04d}</b>\n\n"
@@ -1186,7 +1295,15 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"🕒 <b>Aberto:</b> {criado_fmt} · <b>Concluído:</b> {fechado_fmt}\n"
             f"✅ <b>Encerrado por:</b> {_esc(papel)}"
         )
-        msg_concluido = await _enviar_grupo_seguro(context.bot, queue_id, texto_concluido)
+        msg_concluido = await _enviar_grupo_seguro(
+            context.bot,
+            queue_id,
+            texto_concluido,
+            com_separador=True,
+        )
+
+        efetivo_queue_id = msg_concluido.chat.id if msg_concluido else await asyncio.to_thread(_get_queue_chat_id)
+        chats_enviados: set[int] = set()
 
         legenda_arquivo = (
             f"📁 <b>Arquivo do Ticket #{ticket_id:04d}</b> ({_esc(cat_nome)})\n"
@@ -1194,22 +1311,24 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         await _enviar_doc_grupo_seguro(
             context.bot,
-            queue_id,
+            efetivo_queue_id,
             arq_bytes,
             nome_arq,
             legenda_arquivo,
             reply_to_message_id=msg_concluido.message_id if msg_concluido else None,
+            chats_ja_enviados=chats_enviados,
         )
 
-        # Se houver um chat de log separado configurado, envia cópia lá também
+        # Só envia para log_id se for um grupo/canal realmente diferente do principal
         log_id = await asyncio.to_thread(_get_log_chat_id)
-        if log_id and log_id != queue_id:
+        if log_id and log_id not in chats_enviados:
             await _enviar_doc_grupo_seguro(
                 context.bot,
                 log_id,
                 arq_bytes,
                 nome_arq,
                 legenda_arquivo,
+                chats_ja_enviados=chats_enviados,
             )
 
         try:
@@ -1289,6 +1408,25 @@ async def handler_mensagem_privada(update: Update, context: ContextTypes.DEFAULT
     user = update.effective_user
     msg = update.effective_message
     if not user or not msg or msg.chat.type != "private":
+        return
+
+    # 0. Superadmin configurando sticker separatório via /setsticker
+    if _eh_superadmin(user.id) and context.user_data.get("aguardando_sticker_separador"):
+        if msg.sticker:
+            fid = msg.sticker.file_id
+            await asyncio.to_thread(salvar_config_sac, "separator_sticker_id", fid)
+            context.user_data.pop("aguardando_sticker_separador", None)
+            await msg.reply_text(
+                "✅ <b>Sticker separatório salvo!</b>\n"
+                "Agora ele vai aparecer no grupo separando cada novo bloco de mensagem.",
+                parse_mode="HTML",
+            )
+            return
+        if msg.text and msg.text.strip().lower() in ("cancelar", "sair"):
+            context.user_data.pop("aguardando_sticker_separador", None)
+            await msg.reply_text("❌ Configuração de sticker cancelada.")
+            return
+        await msg.reply_text("Envie um <b>sticker</b> válido agora ou digite <code>cancelar</code>.", parse_mode="HTML")
         return
 
     # 1. Equipe Ecco-Atende
@@ -1438,6 +1576,8 @@ async def main():
     app.add_handler(CommandHandler(["start", "suporte", "ticket", "atendimento"], cmd_start))
     app.add_handler(CommandHandler(["fila", "tickets"], cmd_fila))
     app.add_handler(CommandHandler("setgrupo", cmd_setgrupo))
+    app.add_handler(CommandHandler("setsticker", cmd_setsticker))
+    app.add_handler(CommandHandler("remsticker", cmd_remsticker))
     app.add_handler(CommandHandler(["addatende", "addsac"], cmd_addatende))
     app.add_handler(CommandHandler(["rematende", "remsac"], cmd_rematende))
     app.add_handler(CommandHandler(["veratendentes", "versac"], cmd_veratendentes))
@@ -1476,6 +1616,7 @@ async def main():
         BotCommand("start", "Abrir central de atendimento"),
         BotCommand("fila", "Ver e filtrar tickets abertos (equipe)"),
         BotCommand("identificador", "Alterar apelido anônimo (equipe)"),
+        BotCommand("setsticker", "Definir sticker separatório do grupo (admin)"),
     ])
     await app.bot.set_webhook(url=f"{WEBHOOK_URL}/webhook", allowed_updates=Update.ALL_TYPES)
     keepalive_task = asyncio.create_task(_keepalive_loop(WEBHOOK_URL))
