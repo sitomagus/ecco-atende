@@ -156,11 +156,31 @@ def criar_schema_sac():
             midia_tipo TEXT NOT NULL DEFAULT 'text',
             file_id TEXT,
             conteudo TEXT NOT NULL DEFAULT '',
+            origem_msg_id BIGINT,
             criado_em TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
 
+        ALTER TABLE sac_mensagens
+            ADD COLUMN IF NOT EXISTS origem_msg_id BIGINT;
+
         CREATE INDEX IF NOT EXISTS idx_sac_mensagens_ticket
             ON sac_mensagens (ticket_id, id);
+
+        CREATE TABLE IF NOT EXISTS sac_msg_links (
+            id SERIAL PRIMARY KEY,
+            ticket_id INTEGER NOT NULL REFERENCES sac_tickets(id) ON DELETE CASCADE,
+            cli_chat_id BIGINT NOT NULL,
+            cli_msg_id BIGINT NOT NULL,
+            atd_chat_id BIGINT NOT NULL,
+            atd_msg_id BIGINT NOT NULL,
+            criado_em TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_sac_msg_links_cli
+            ON sac_msg_links (cli_chat_id, cli_msg_id);
+
+        CREATE INDEX IF NOT EXISTS idx_sac_msg_links_atd
+            ON sac_msg_links (atd_chat_id, atd_msg_id);
 
         CREATE TABLE IF NOT EXISTS sac_config (
             chave TEXT PRIMARY KEY,
@@ -170,6 +190,51 @@ def criar_schema_sac():
     conn.commit()
     cur.close()
     conn.close()
+
+
+def salvar_link_mensagem_sac(
+    ticket_id: int,
+    cli_chat_id: int,
+    cli_msg_id: int,
+    atd_chat_id: int,
+    atd_msg_id: int,
+):
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("""
+        INSERT INTO sac_msg_links (ticket_id, cli_chat_id, cli_msg_id, atd_chat_id, atd_msg_id)
+        VALUES (%s, %s, %s, %s, %s)
+    """, (ticket_id, cli_chat_id, cli_msg_id, atd_chat_id, atd_msg_id))
+    conn.commit()
+    cur.close()
+    conn.close()
+
+
+def obter_destino_reacao_sac(chat_id: int, message_id: int) -> tuple[int, int] | None:
+    """Dado um chat privado e message_id onde ocorreu uma reação, retorna (dest_chat_id, dest_msg_id)."""
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT l.cli_chat_id, l.cli_msg_id, l.atd_chat_id, l.atd_msg_id
+        FROM sac_msg_links l
+        JOIN sac_tickets t ON t.id = l.ticket_id
+        WHERE t.status IN ('aberto', 'em_atendimento')
+          AND (
+              (l.cli_chat_id = %s AND l.cli_msg_id = %s)
+              OR (l.atd_chat_id = %s AND l.atd_msg_id = %s)
+          )
+        ORDER BY l.id DESC
+        LIMIT 1
+    """, (chat_id, message_id, chat_id, message_id))
+    row = cur.fetchone()
+    cur.close()
+    conn.close()
+    if not row:
+        return None
+    cli_chat_id, cli_msg_id, atd_chat_id, atd_msg_id = row
+    if cli_chat_id == chat_id and cli_msg_id == message_id:
+        return atd_chat_id, atd_msg_id
+    return cli_chat_id, cli_msg_id
 
 
 def salvar_config_sac(chave: str, valor: str):
@@ -642,13 +707,14 @@ def registrar_mensagem_sac(
     conteudo: str,
     midia_tipo: str = "text",
     file_id: str | None = None,
+    origem_msg_id: int | None = None,
 ):
     conn = get_db()
     cur = conn.cursor()
     cur.execute("""
-        INSERT INTO sac_mensagens (ticket_id, autor_tipo, autor_id, autor_nome, midia_tipo, file_id, conteudo)
-        VALUES (%s, %s, %s, %s, %s, %s, %s)
-    """, (ticket_id, autor_tipo, autor_id, autor_nome, midia_tipo, file_id, conteudo or ""))
+        INSERT INTO sac_mensagens (ticket_id, autor_tipo, autor_id, autor_nome, midia_tipo, file_id, conteudo, origem_msg_id)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+    """, (ticket_id, autor_tipo, autor_id, autor_nome, midia_tipo, file_id, conteudo or "", origem_msg_id))
     conn.commit()
     cur.close()
     conn.close()
@@ -659,9 +725,9 @@ def listar_mensagens_ticket(ticket_id: int, limite: int | None = None) -> list[d
     cur = conn.cursor()
     if limite:
         cur.execute("""
-            SELECT autor_tipo, autor_id, autor_nome, midia_tipo, file_id, conteudo, criado_em
+            SELECT autor_tipo, autor_id, autor_nome, midia_tipo, file_id, conteudo, origem_msg_id, criado_em
             FROM (
-                SELECT id, autor_tipo, autor_id, autor_nome, midia_tipo, file_id, conteudo, criado_em
+                SELECT id, autor_tipo, autor_id, autor_nome, midia_tipo, file_id, conteudo, origem_msg_id, criado_em
                 FROM sac_mensagens
                 WHERE ticket_id = %s
                 ORDER BY id DESC
@@ -671,7 +737,7 @@ def listar_mensagens_ticket(ticket_id: int, limite: int | None = None) -> list[d
         """, (ticket_id, limite))
     else:
         cur.execute("""
-            SELECT autor_tipo, autor_id, autor_nome, midia_tipo, file_id, conteudo, criado_em
+            SELECT autor_tipo, autor_id, autor_nome, midia_tipo, file_id, conteudo, origem_msg_id, criado_em
             FROM sac_mensagens
             WHERE ticket_id = %s
             ORDER BY id ASC
@@ -687,7 +753,8 @@ def listar_mensagens_ticket(ticket_id: int, limite: int | None = None) -> list[d
             "midia_tipo": r[3],
             "file_id": r[4],
             "conteudo": r[5],
-            "criado_em": r[6],
+            "origem_msg_id": r[6],
+            "criado_em": r[7],
         }
         for r in rows
     ]

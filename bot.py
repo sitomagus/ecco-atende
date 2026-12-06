@@ -3,13 +3,21 @@ import html
 import os
 import re
 from aiohttp import web
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, ReactionTypeEmoji, Update
+from telegram import (
+    BotCommand,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    ReactionTypeEmoji,
+    Update,
+)
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
+    MessageReactionHandler,
     filters,
 )
 from telegram.request import HTTPXRequest
@@ -29,6 +37,7 @@ from sac_store import (
     listar_tickets_fila,
     obter_atendente,
     obter_config_sac,
+    obter_destino_reacao_sac,
     obter_perfil_jogador_ecco,
     obter_ticket_atendente,
     obter_ticket_cliente,
@@ -36,6 +45,7 @@ from sac_store import (
     registrar_mensagem_sac,
     remover_atendente,
     salvar_config_sac,
+    salvar_link_mensagem_sac,
     transferir_ticket,
     validar_identificador,
 )
@@ -198,60 +208,60 @@ async def _enviar_com_quote(
     file_id: str | None,
     conteudo: str,
     reply_markup=None,
-) -> bool:
+) -> Message | None:
+    """Envia a mensagem com cabeçalho em quote e retorna o objeto Message enviado (ou None se falhar)."""
     quote_block = f"<blockquote>{quote_header}</blockquote>"
     texto_esc = _esc(conteudo) if conteudo else ""
     corpo = f"{quote_block}\n{texto_esc}" if texto_esc else quote_block
 
-    async def _disparar(destino_id: int):
+    async def _disparar(destino_id: int) -> Message:
         if midia_tipo == "text":
-            await bot.send_message(
+            return await bot.send_message(
                 chat_id=destino_id,
                 text=corpo[:4090],
                 parse_mode="HTML",
                 reply_markup=reply_markup,
             )
-            return
 
         if midia_tipo == "sticker":
             await bot.send_message(chat_id=destino_id, text=quote_block, parse_mode="HTML", reply_markup=reply_markup)
-            await bot.send_sticker(chat_id=destino_id, sticker=file_id)
-            return
+            return await bot.send_sticker(chat_id=destino_id, sticker=file_id)
 
         legenda_curta = len(corpo) <= 1000
         caption_envio = corpo if legenda_curta else quote_block
 
         if midia_tipo == "photo":
-            await bot.send_photo(chat_id=destino_id, photo=file_id, caption=caption_envio, parse_mode="HTML", reply_markup=reply_markup)
+            sent = await bot.send_photo(chat_id=destino_id, photo=file_id, caption=caption_envio, parse_mode="HTML", reply_markup=reply_markup)
         elif midia_tipo == "document":
-            await bot.send_document(chat_id=destino_id, document=file_id, caption=caption_envio, parse_mode="HTML", reply_markup=reply_markup)
+            sent = await bot.send_document(chat_id=destino_id, document=file_id, caption=caption_envio, parse_mode="HTML", reply_markup=reply_markup)
         elif midia_tipo == "animation":
-            await bot.send_animation(chat_id=destino_id, animation=file_id, caption=caption_envio, parse_mode="HTML", reply_markup=reply_markup)
+            sent = await bot.send_animation(chat_id=destino_id, animation=file_id, caption=caption_envio, parse_mode="HTML", reply_markup=reply_markup)
         elif midia_tipo == "video":
-            await bot.send_video(chat_id=destino_id, video=file_id, caption=caption_envio, parse_mode="HTML", reply_markup=reply_markup)
+            sent = await bot.send_video(chat_id=destino_id, video=file_id, caption=caption_envio, parse_mode="HTML", reply_markup=reply_markup)
         elif midia_tipo == "voice":
-            await bot.send_voice(chat_id=destino_id, voice=file_id, caption=caption_envio, parse_mode="HTML", reply_markup=reply_markup)
+            sent = await bot.send_voice(chat_id=destino_id, voice=file_id, caption=caption_envio, parse_mode="HTML", reply_markup=reply_markup)
         elif midia_tipo == "audio":
-            await bot.send_audio(chat_id=destino_id, audio=file_id, caption=caption_envio, parse_mode="HTML", reply_markup=reply_markup)
+            sent = await bot.send_audio(chat_id=destino_id, audio=file_id, caption=caption_envio, parse_mode="HTML", reply_markup=reply_markup)
+        else:
+            sent = await bot.send_message(chat_id=destino_id, text=corpo[:4090], parse_mode="HTML", reply_markup=reply_markup)
 
         if not legenda_curta and texto_esc:
             await bot.send_message(chat_id=destino_id, text=texto_esc[:4090], parse_mode="HTML")
+        return sent
 
     try:
-        await _disparar(chat_id)
-        return True
+        return await _disparar(chat_id)
     except Exception as exc:
         novo_id = getattr(exc, "new_chat_id", None)
         if novo_id:
             await asyncio.to_thread(salvar_config_sac, "queue_chat_id", str(novo_id))
             try:
-                await _disparar(novo_id)
-                return True
+                return await _disparar(novo_id)
             except Exception as exc2:
                 print(f"⚠️ Falha após migração ({novo_id}): {exc2}", flush=True)
-                return False
+                return None
         print(f"⚠️ Falha ao enviar ({midia_tipo}) para {chat_id}: {exc}", flush=True)
-        return False
+        return None
 
 
 def _teclado_atendente(ticket_id: int) -> InlineKeyboardMarkup:
@@ -673,6 +683,7 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 item["conteudo"],
                 item["midia_tipo"],
                 item["file_id"],
+                item.get("msg_id"),
             )
         return
 
@@ -800,7 +811,18 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for m in historico:
             if m["autor_tipo"] == "cliente":
                 header = f"🫧 <b>{_esc(apelido_cli)}</b> · {_esc(user_cli)}"
-                await _enviar_com_quote(context.bot, uid, header, m["midia_tipo"], m["file_id"], m["conteudo"])
+                sent_msg = await _enviar_com_quote(
+                    context.bot, uid, header, m["midia_tipo"], m["file_id"], m["conteudo"]
+                )
+                if sent_msg and m.get("origem_msg_id"):
+                    await asyncio.to_thread(
+                        salvar_link_mensagem_sac,
+                        ticket_id,
+                        tk["cliente_id"],
+                        m["origem_msg_id"],
+                        uid,
+                        sent_msg.message_id,
+                    )
 
         try:
             await context.bot.send_message(
@@ -1045,16 +1067,53 @@ async def handler_migracao_grupo(update: Update, context: ContextTypes.DEFAULT_T
         print(f"ℹ️ Grupo migrado para supergrupo: {msg.migrate_to_chat_id}", flush=True)
 
 
-async def _reagir_seguro(bot, chat_id: int, message_id: int, emoji: str = "👀"):
-    """Adiciona reação na mensagem recebida no PV quando suportado pelo Telegram."""
+async def handler_reacao_privada(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Espelha exatamente a reação de emoji feita pelo cliente ou atendente no PV do outro."""
+    mr = update.message_reaction
+    if not mr or not mr.chat or mr.chat.type != "private":
+        return
+    if mr.user and mr.user.is_bot:
+        return
+
+    destino = await asyncio.to_thread(obter_destino_reacao_sac, mr.chat.id, mr.message_id)
+    if not destino:
+        return
+
+    dest_chat_id, dest_msg_id = destino
+    novas = list(mr.new_reaction or [])
+
+    if not novas:
+        try:
+            await context.bot.set_message_reaction(
+                chat_id=dest_chat_id,
+                message_id=dest_msg_id,
+                reaction=[],
+            )
+        except Exception:
+            pass
+        return
+
     try:
-        await bot.set_message_reaction(
-            chat_id=chat_id,
-            message_id=message_id,
-            reaction=[ReactionTypeEmoji(emoji=emoji)],
+        await context.bot.set_message_reaction(
+            chat_id=dest_chat_id,
+            message_id=dest_msg_id,
+            reaction=novas,
         )
     except Exception:
-        pass
+        emojis_padrao = [
+            ReactionTypeEmoji(emoji=r.emoji)
+            for r in novas
+            if getattr(r, "emoji", None)
+        ]
+        if emojis_padrao:
+            try:
+                await context.bot.set_message_reaction(
+                    chat_id=dest_chat_id,
+                    message_id=dest_msg_id,
+                    reaction=emojis_padrao,
+                )
+            except Exception:
+                pass
 
 
 async def handler_mensagem_privada(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1107,15 +1166,23 @@ async def handler_mensagem_privada(update: Update, context: ContextTypes.DEFAULT
             conteudo,
             midia_tipo,
             file_id,
+            msg.message_id,
         )
         header = f"💠 <b>{_esc(atd['identificador'])}</b> · Ecco-Atende"
-        enviado = await _enviar_com_quote(
+        sent_msg = await _enviar_com_quote(
             context.bot, tk_ativo["cliente_id"], header, midia_tipo, file_id, conteudo
         )
-        if not enviado:
+        if not sent_msg:
             await msg.reply_text("⚠️ Não foi possível entregar ao jogador (ele pode ter bloqueado o bot).")
         else:
-            await _reagir_seguro(context.bot, msg.chat_id, msg.message_id, "🕊️")
+            await asyncio.to_thread(
+                salvar_link_mensagem_sac,
+                tk_ativo["id"],
+                tk_ativo["cliente_id"],
+                sent_msg.message_id,
+                user.id,
+                msg.message_id,
+            )
         return
 
     # 2. Jogador
@@ -1124,7 +1191,12 @@ async def handler_mensagem_privada(update: Update, context: ContextTypes.DEFAULT
         midia_tipo, file_id, conteudo = _extrair_conteudo_mensagem(msg)
         rascunhos = context.user_data.setdefault("rascunhos_ticket", [])
         if len(rascunhos) < 10:
-            rascunhos.append({"midia_tipo": midia_tipo, "file_id": file_id, "conteudo": conteudo})
+            rascunhos.append({
+                "midia_tipo": midia_tipo,
+                "file_id": file_id,
+                "conteudo": conteudo,
+                "msg_id": msg.message_id,
+            })
         if len(rascunhos) == 1:
             await cmd_start(update, context)
         return
@@ -1142,12 +1214,23 @@ async def handler_mensagem_privada(update: Update, context: ContextTypes.DEFAULT
         conteudo,
         midia_tipo,
         file_id,
+        msg.message_id,
     )
 
-    await _reagir_seguro(context.bot, msg.chat_id, msg.message_id, "👀")
     if tk_cli["status"] == "em_atendimento" and tk_cli["atendente_id"]:
         header = f"🫧 <b>{_esc(apelido_cli)}</b> · {_esc(user_cli)}"
-        await _enviar_com_quote(context.bot, tk_cli["atendente_id"], header, midia_tipo, file_id, conteudo)
+        sent_msg = await _enviar_com_quote(
+            context.bot, tk_cli["atendente_id"], header, midia_tipo, file_id, conteudo
+        )
+        if sent_msg:
+            await asyncio.to_thread(
+                salvar_link_mensagem_sac,
+                tk_cli["id"],
+                user.id,
+                msg.message_id,
+                tk_cli["atendente_id"],
+                sent_msg.message_id,
+            )
     else:
         if context.user_data.get("avisado_fila_ticket") != tk_cli["id"]:
             context.user_data["avisado_fila_ticket"] = tk_cli["id"]
@@ -1191,6 +1274,7 @@ async def main():
     app.add_handler(CommandHandler(["veratendentes", "versac"], cmd_veratendentes))
     app.add_handler(CommandHandler("identificador", cmd_identificador))
     app.add_handler(CallbackQueryHandler(callback_sac, pattern=r"^sac\|"))
+    app.add_handler(MessageReactionHandler(handler_reacao_privada))
     app.add_handler(MessageHandler(filters.StatusUpdate.MIGRATE, handler_migracao_grupo))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, handler_mensagem_privada))
 
