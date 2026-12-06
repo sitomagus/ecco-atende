@@ -1,5 +1,7 @@
 import asyncio
+import base64
 import html
+import mimetypes
 import os
 import re
 from aiohttp import web
@@ -31,10 +33,11 @@ from sac_store import (
     contar_fila_por_categoria,
     criar_schema_sac,
     definir_identificador,
-    encerrar_ticket_e_gerar_txt,
+    encerrar_ticket_no_banco,
     listar_atendentes_status,
     listar_mensagens_ticket,
     listar_tickets_fila,
+    montar_html_arquivo_ticket,
     obter_atendente,
     obter_config_sac,
     obter_destino_reacao_sac,
@@ -46,6 +49,7 @@ from sac_store import (
     remover_atendente,
     salvar_config_sac,
     salvar_link_mensagem_sac,
+    salvar_msg_fila_ticket,
     transferir_ticket,
     validar_identificador,
 )
@@ -108,33 +112,75 @@ async def _enviar_grupo_seguro(
     chat_id: int,
     text: str,
     reply_markup=None,
-) -> bool:
+) -> Message | None:
     """Envia mensagem no grupo tratando automaticamente migração de grupo -> supergrupo."""
     try:
-        await bot.send_message(
+        return await bot.send_message(
             chat_id=chat_id,
             text=text,
             reply_markup=reply_markup,
             parse_mode="HTML",
         )
-        return True
     except Exception as exc:
         novo_id = getattr(exc, "new_chat_id", None)
         if novo_id:
             await asyncio.to_thread(salvar_config_sac, "queue_chat_id", str(novo_id))
             try:
-                await bot.send_message(
+                return await bot.send_message(
                     chat_id=novo_id,
                     text=text,
                     reply_markup=reply_markup,
                     parse_mode="HTML",
                 )
-                return True
             except Exception as exc2:
                 print(f"⚠️ Erro ao enviar após migração ({novo_id}): {exc2}", flush=True)
-                return False
+                return None
         print(f"⚠️ Falha ao enviar no grupo {chat_id}: {exc}", flush=True)
-        return False
+        return None
+
+
+async def _enviar_doc_grupo_seguro(
+    bot,
+    chat_id: int,
+    file_bytes: bytes,
+    filename: str,
+    caption: str,
+    reply_to_message_id: int | None = None,
+) -> Message | None:
+    """Envia documento no grupo com tratamento de supergrupo e recriação limpa de BytesIO."""
+    import io
+
+    async def _disparar(destino_id: int, reply_id: int | None) -> Message:
+        buf = io.BytesIO(file_bytes)
+        buf.name = filename
+        return await bot.send_document(
+            chat_id=destino_id,
+            document=buf,
+            filename=filename,
+            caption=caption[:1020],
+            parse_mode="HTML",
+            reply_to_message_id=reply_id,
+        )
+
+    try:
+        return await _disparar(chat_id, reply_to_message_id)
+    except Exception as exc:
+        novo_id = getattr(exc, "new_chat_id", None)
+        if novo_id:
+            await asyncio.to_thread(salvar_config_sac, "queue_chat_id", str(novo_id))
+            try:
+                return await _disparar(novo_id, None)
+            except Exception as exc2:
+                print(f"⚠️ Erro ao enviar arquivo após migração ({novo_id}): {exc2}", flush=True)
+                return None
+        if reply_to_message_id is not None:
+            try:
+                return await _disparar(chat_id, None)
+            except Exception as exc3:
+                print(f"⚠️ Falha ao enviar arquivo no grupo {chat_id}: {exc3}", flush=True)
+                return None
+        print(f"⚠️ Falha ao enviar arquivo no grupo {chat_id}: {exc}", flush=True)
+        return None
 
 
 async def _notificar_equipe_fila(
@@ -160,9 +206,11 @@ async def _notificar_equipe_fila(
     )
 
     queue_id = await asyncio.to_thread(_get_queue_chat_id)
-    ok_gp = await _enviar_grupo_seguro(bot, queue_id, texto_gp, reply_markup=_teclado_fila(ticket_id))
+    sent_gp = await _enviar_grupo_seguro(bot, queue_id, texto_gp, reply_markup=_teclado_fila(ticket_id))
 
-    if not ok_gp:
+    if sent_gp:
+        await asyncio.to_thread(salvar_msg_fila_ticket, ticket_id, sent_gp.chat.id, sent_gp.message_id)
+    else:
         equipe = await asyncio.to_thread(listar_atendentes_status)
         for membro in equipe:
             if not membro["ticket_ativo"] and membro["identificador"]:
@@ -198,6 +246,59 @@ def _extrair_conteudo_mensagem(msg) -> tuple[str, str | None, str]:
     if msg.sticker:
         return "sticker", msg.sticker.file_id, msg.sticker.emoji or ""
     return "text", None, msg.text or ""
+
+
+async def _baixar_midias_para_arquivo(bot, mensagens: list[dict]) -> dict[int, dict]:
+    """Baixa imagens e anexos enviados durante o ticket para embutir direto no arquivo final."""
+    resultado: dict[int, dict] = {}
+    limite_bytes = 12 * 1024 * 1024  # 12 MB por anexo
+
+    for m in mensagens:
+        if m["autor_tipo"] == "sistema" or m["midia_tipo"] == "text" or not m.get("file_id"):
+            continue
+        msg_db_id = m["id"]
+        fid = m["file_id"]
+        tipo = m["midia_tipo"]
+        try:
+            tg_file = await bot.get_file(fid)
+            if tg_file.file_size and tg_file.file_size > limite_bytes:
+                resultado[msg_db_id] = {"erro": f"Arquivo acima de 12 MB ({tg_file.file_size // (1024*1024)} MB)"}
+                continue
+            raw = bytes(await tg_file.download_as_bytearray())
+            file_path = tg_file.file_path or ""
+            ext = os.path.splitext(file_path)[1].lower()
+
+            if tipo == "photo":
+                mime = "image/jpeg" if ext not in (".png", ".webp", ".gif") else f"image/{ext.lstrip('.')}"
+            elif tipo == "sticker":
+                if ext == ".webm":
+                    mime = "video/webm"
+                elif ext == ".tgs":
+                    mime = "application/octet-stream"
+                else:
+                    mime = "image/webp"
+            elif tipo == "animation":
+                mime = "video/mp4" if ext != ".gif" else "image/gif"
+            elif tipo == "video":
+                mime = "video/mp4"
+            elif tipo == "voice":
+                mime = "audio/ogg"
+            elif tipo == "audio":
+                mime = mimetypes.guess_type(file_path)[0] or "audio/mpeg"
+            else:
+                mime = mimetypes.guess_type(file_path)[0] or "application/octet-stream"
+
+            b64 = base64.b64encode(raw).decode("ascii")
+            nome_arq = os.path.basename(file_path) if file_path else f"anexo_{msg_db_id}{ext or ''}"
+            resultado[msg_db_id] = {
+                "data_uri": f"data:{mime};base64,{b64}",
+                "mime": mime,
+                "filename": nome_arq,
+            }
+        except Exception as exc:
+            resultado[msg_db_id] = {"erro": f"Não disponível ({type(exc).__name__})"}
+
+    return resultado
 
 
 async def _enviar_com_quote(
@@ -762,6 +863,13 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cat_label = CATEGORIAS_ATENDE.get(tk["categoria"], tk["categoria"])
 
         eh_privado = bool(q.message and q.message.chat and q.message.chat.type == "private")
+        texto_gp_atendendo = (
+            f"✅ <b>Ticket #{ticket_id} em atendimento</b>\n\n"
+            f"📂 <b>Assunto:</b> {_esc(cat_label)}\n"
+            f"🫧 <b>Jogador:</b> {_esc(apelido_cli)} ({_esc(user_cli)})\n"
+            f"💠 <b>Atendente:</b> {_esc(tk['identificador'])}"
+        )
+
         if eh_privado:
             try:
                 await q.edit_message_text(
@@ -776,21 +884,31 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 pass
 
-            queue_id = await asyncio.to_thread(_get_queue_chat_id)
-            await _enviar_grupo_seguro(
-                context.bot,
-                queue_id,
-                f"✅ <b>Ticket #{ticket_id}</b> ({_esc(cat_label)}) assumido no PV por <b>{_esc(tk['identificador'])}</b>.",
-            )
+            if tk.get("queue_chat_id") and tk.get("queue_msg_id"):
+                try:
+                    await context.bot.edit_message_text(
+                        chat_id=tk["queue_chat_id"],
+                        message_id=tk["queue_msg_id"],
+                        text=texto_gp_atendendo,
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    queue_id = await asyncio.to_thread(_get_queue_chat_id)
+                    await _enviar_grupo_seguro(
+                        context.bot,
+                        queue_id,
+                        f"✅ <b>Ticket #{ticket_id}</b> ({_esc(cat_label)}) assumido no PV por <b>{_esc(tk['identificador'])}</b>.",
+                    )
+            else:
+                queue_id = await asyncio.to_thread(_get_queue_chat_id)
+                await _enviar_grupo_seguro(
+                    context.bot,
+                    queue_id,
+                    f"✅ <b>Ticket #{ticket_id}</b> ({_esc(cat_label)}) assumido no PV por <b>{_esc(tk['identificador'])}</b>.",
+                )
         else:
             try:
-                await q.edit_message_text(
-                    f"✅ <b>Ticket #{ticket_id} em atendimento</b>\n\n"
-                    f"📂 <b>Assunto:</b> {_esc(cat_label)}\n"
-                    f"🫧 <b>Jogador:</b> {_esc(apelido_cli)} ({_esc(user_cli)})\n"
-                    f"💠 <b>Atendente:</b> {_esc(tk['identificador'])}",
-                    parse_mode="HTML",
-                )
+                await q.edit_message_text(texto_gp_atendendo, parse_mode="HTML")
             except Exception:
                 pass
 
@@ -997,15 +1115,19 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ticket_id = int(partes[2])
         atd = await asyncio.to_thread(obter_atendente, uid)
         papel = f"Ecco-Atende ({atd['identificador']})" if atd else "Jogador"
-        ok, info, txt_buf, nome_arq = await asyncio.to_thread(
-            encerrar_ticket_e_gerar_txt, ticket_id, uid, papel
+        ok, info, mensagens = await asyncio.to_thread(
+            encerrar_ticket_no_banco, ticket_id, uid, papel
         )
         if not ok:
             await q.answer("Esse ticket já estava encerrado.", show_alert=True)
             return
 
         await q.answer("Ticket encerrado!")
-        await q.edit_message_text(f"✅ Ticket <b>#{ticket_id}</b> encerrado com sucesso.", parse_mode="HTML")
+        await q.edit_message_text(
+            f"✅ Ticket <b>#{ticket_id}</b> encerrado com sucesso.\n"
+            "📦 Gerando e enviando o arquivo completo da conversa no grupo...",
+            parse_mode="HTML",
+        )
 
         outro_id = info["cliente_id"] if uid != info["cliente_id"] else info["atendente_id"]
         if outro_id:
@@ -1018,39 +1140,86 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 pass
 
+        cat_nome = CATEGORIAS_ATENDE.get(info["categoria"], info["categoria"])
+        criado_fmt = info["criado_em"].astimezone(TZ_ATENDE).strftime("%d/%m/%Y %H:%M")
+        fechado_fmt = info["fechado_em"].astimezone(TZ_ATENDE).strftime("%d/%m/%Y %H:%M")
+
+        # 1. Atualiza o card original no grupo (se existir) para constar como concluído
+        if info.get("queue_chat_id") and info.get("queue_msg_id"):
+            try:
+                await context.bot.edit_message_text(
+                    chat_id=info["queue_chat_id"],
+                    message_id=info["queue_msg_id"],
+                    text=(
+                        f"🏁 <b>Ticket #{ticket_id} concluído</b>\n\n"
+                        f"📂 <b>Assunto:</b> {_esc(cat_nome)}\n"
+                        f"🫧 <b>Jogador:</b> {_esc(info['apelido_cli'])} ({_esc(info['user_cli'])})\n"
+                        f"💠 <b>Atendente:</b> {_esc(info['atendente_nome'])}\n"
+                        f"🕒 <b>Concluído em:</b> {fechado_fmt}"
+                    ),
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+
+        # 2. Baixa todas as imagens/anexos do atendimento e gera o arquivo completo com o nome do ticket
+        midias_embutidas = await _baixar_midias_para_arquivo(context.bot, mensagens)
+        arq_buf = await asyncio.to_thread(
+            montar_html_arquivo_ticket, info, mensagens, midias_embutidas
+        )
+        arq_bytes = arq_buf.getvalue()
+        nome_arq = info["nome_arquivo"]
+
+        total_msgs = sum(1 for m in mensagens if m["autor_tipo"] != "sistema")
+        total_imgs = sum(
+            1 for m in mensagens
+            if m["autor_tipo"] != "sistema" and m["midia_tipo"] != "text"
+        )
+
+        # 3. Envia no grupo a confirmação de atendimento concluído + o arquivo logo em seguida
+        queue_id = await asyncio.to_thread(_get_queue_chat_id)
+        texto_concluido = (
+            f"🏁 <b>Atendimento Concluído · Ticket #{ticket_id:04d}</b>\n\n"
+            f"📂 <b>Assunto:</b> {_esc(cat_nome)}\n"
+            f"🫧 <b>Jogador:</b> {_esc(info['apelido_cli'])} ({_esc(info['user_cli'])}) · <code>{info['cliente_id']}</code>\n"
+            f"💠 <b>Atendente:</b> {_esc(info['atendente_nome'])}\n"
+            f"🕒 <b>Aberto:</b> {criado_fmt} · <b>Concluído:</b> {fechado_fmt}\n"
+            f"✅ <b>Encerrado por:</b> {_esc(papel)}"
+        )
+        msg_concluido = await _enviar_grupo_seguro(context.bot, queue_id, texto_concluido)
+
+        legenda_arquivo = (
+            f"📁 <b>Arquivo do Ticket #{ticket_id:04d}</b> ({_esc(cat_nome)})\n"
+            f"💬 <b>{total_msgs}</b> mensagem(ns) · 🖼️ <b>{total_imgs}</b> mídia(s) salva(s) dentro do arquivo"
+        )
+        await _enviar_doc_grupo_seguro(
+            context.bot,
+            queue_id,
+            arq_bytes,
+            nome_arq,
+            legenda_arquivo,
+            reply_to_message_id=msg_concluido.message_id if msg_concluido else None,
+        )
+
+        # Se houver um chat de log separado configurado, envia cópia lá também
         log_id = await asyncio.to_thread(_get_log_chat_id)
-        midias_do_ticket = await asyncio.to_thread(listar_mensagens_ticket, ticket_id)
-        anexos_midia = [
-            m for m in midias_do_ticket
-            if m["autor_tipo"] != "sistema" and m["midia_tipo"] != "text" and m.get("file_id")
-        ]
+        if log_id and log_id != queue_id:
+            await _enviar_doc_grupo_seguro(
+                context.bot,
+                log_id,
+                arq_bytes,
+                nome_arq,
+                legenda_arquivo,
+            )
+
         try:
-            await context.bot.send_document(
-                chat_id=log_id,
-                document=txt_buf,
-                filename=nome_arq,
-                caption=(
-                    f"📄 <b>Registro Encerrado · Ticket #{ticket_id:04d}</b>\n"
-                    f"📂 Assunto: {_esc(CATEGORIAS_ATENDE.get(info['categoria'], info['categoria']))}\n"
-                    f"🫧 Jogador: {_esc(info['apelido_cli'])} ({_esc(info['user_cli'])})\n"
-                    f"💠 Atendente: {_esc(info['atendente_nome'])} · 📎 Mídias: <b>{len(anexos_midia)}</b>"
-                ),
+            await q.edit_message_text(
+                f"✅ Ticket <b>#{ticket_id}</b> encerrado com sucesso!\n"
+                f"📁 Arquivo <code>{_esc(nome_arq)}</code> enviado no grupo.",
                 parse_mode="HTML",
             )
-            for idx_a, am in enumerate(anexos_midia, 1):
-                quem_a = info["apelido_cli"] if am["autor_tipo"] == "cliente" else am["autor_nome"]
-                leg_a = f" — {_esc(am['conteudo'])}" if am.get("conteudo") else ""
-                hdr_a = f"📎 <b>Mídia {idx_a}/{len(anexos_midia)} · Ticket #{ticket_id:04d}</b>\n{_esc(quem_a)}{leg_a}"
-                await _enviar_com_quote(
-                    context.bot,
-                    log_id,
-                    hdr_a,
-                    am["midia_tipo"],
-                    am["file_id"],
-                    "",
-                )
-        except Exception as exc:
-            print(f"⚠️ Falha ao enviar registro/mídias do ticket #{ticket_id}: {exc}", flush=True)
+        except Exception:
+            pass
         return
 
     if acao == "noop":
