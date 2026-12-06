@@ -177,11 +177,20 @@ def criar_schema_sac():
             file_id TEXT,
             conteudo TEXT NOT NULL DEFAULT '',
             origem_msg_id BIGINT,
+            reply_to_msg_id BIGINT,
+            reply_autor TEXT,
+            reply_trecho TEXT,
             criado_em TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
 
         ALTER TABLE sac_mensagens
             ADD COLUMN IF NOT EXISTS origem_msg_id BIGINT;
+        ALTER TABLE sac_mensagens
+            ADD COLUMN IF NOT EXISTS reply_to_msg_id BIGINT;
+        ALTER TABLE sac_mensagens
+            ADD COLUMN IF NOT EXISTS reply_autor TEXT;
+        ALTER TABLE sac_mensagens
+            ADD COLUMN IF NOT EXISTS reply_trecho TEXT;
 
         CREATE INDEX IF NOT EXISTS idx_sac_mensagens_ticket
             ON sac_mensagens (ticket_id, id);
@@ -210,6 +219,30 @@ def criar_schema_sac():
     conn.commit()
     cur.close()
     conn.close()
+
+
+def formatar_trecho_reply(midia_tipo: str, conteudo: str, limite: int = 220) -> str:
+    rotulos = {
+        "photo": "🖼️ Foto",
+        "document": "📄 Documento",
+        "video": "🎬 Vídeo",
+        "voice": "🎤 Mensagem de voz",
+        "audio": "🎧 Áudio",
+        "animation": "🎞️ GIF",
+        "sticker": "💠 Sticker",
+    }
+    txt = re.sub(r"\s+", " ", (conteudo or "").strip())
+    if midia_tipo == "text" or not midia_tipo:
+        base = txt or "Mensagem"
+    elif midia_tipo == "sticker":
+        base = f"💠 Sticker {txt}".strip()
+    else:
+        prefixo = rotulos.get(midia_tipo, f"📎 {midia_tipo}")
+        base = f"{prefixo}: {txt}" if txt else prefixo
+
+    if len(base) > limite:
+        return base[: limite - 1].rstrip() + "…"
+    return base
 
 
 def salvar_msg_fila_ticket(ticket_id: int, chat_id: int, message_id: int):
@@ -262,6 +295,75 @@ def salvar_link_mensagem_sac(
     conn.commit()
     cur.close()
     conn.close()
+
+
+def obter_contexto_reply_sac(ticket_id: int, chat_id: int, reply_msg_id: int) -> dict | None:
+    """Resolve o destino no chat da outra ponta e os metadados da mensagem respondida."""
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT cli_chat_id, cli_msg_id, atd_chat_id, atd_msg_id
+        FROM sac_msg_links
+        WHERE ticket_id = %s
+          AND (
+              (cli_chat_id = %s AND cli_msg_id = %s)
+              OR (atd_chat_id = %s AND atd_msg_id = %s)
+          )
+        ORDER BY id DESC
+        LIMIT 1
+    """, (ticket_id, chat_id, reply_msg_id, chat_id, reply_msg_id))
+    link = cur.fetchone()
+
+    dest_chat_id = None
+    dest_msg_id = None
+    candidatos_origem = [reply_msg_id]
+
+    if link:
+        cli_chat_id, cli_msg_id, atd_chat_id, atd_msg_id = link
+        if cli_chat_id == chat_id and cli_msg_id == reply_msg_id:
+            dest_chat_id = atd_chat_id
+            dest_msg_id = atd_msg_id
+        else:
+            dest_chat_id = cli_chat_id
+            dest_msg_id = cli_msg_id
+        candidatos_origem = list(dict.fromkeys([cli_msg_id, atd_msg_id]))
+
+    cur.execute("""
+        SELECT id, autor_tipo, autor_id, autor_nome, midia_tipo, conteudo, origem_msg_id
+        FROM sac_mensagens
+        WHERE ticket_id = %s
+          AND origem_msg_id = ANY(%s)
+          AND autor_tipo <> 'sistema'
+        ORDER BY id DESC
+        LIMIT 1
+    """, (ticket_id, candidatos_origem))
+    orig = cur.fetchone()
+    cur.close()
+    conn.close()
+
+    if not link and not orig:
+        return None
+
+    reply_autor = None
+    reply_trecho = None
+    origem_msg_id = None
+
+    if orig:
+        _, autor_tipo, autor_id, autor_nome, midia_tipo, conteudo, origem_msg_id = orig
+        if autor_tipo == "cliente" and autor_id:
+            apelido_cli, _ = obter_perfil_jogador_ecco(autor_id)
+            reply_autor = apelido_cli
+        else:
+            reply_autor = autor_nome
+        reply_trecho = formatar_trecho_reply(midia_tipo, conteudo)
+
+    return {
+        "dest_chat_id": dest_chat_id,
+        "dest_msg_id": dest_msg_id,
+        "origem_msg_id": origem_msg_id,
+        "reply_autor": reply_autor,
+        "reply_trecho": reply_trecho,
+    }
 
 
 def obter_destino_reacao_sac(chat_id: int, message_id: int) -> tuple[int, int] | None:
@@ -766,13 +868,31 @@ def registrar_mensagem_sac(
     midia_tipo: str = "text",
     file_id: str | None = None,
     origem_msg_id: int | None = None,
+    reply_to_msg_id: int | None = None,
+    reply_autor: str | None = None,
+    reply_trecho: str | None = None,
 ):
     conn = get_db()
     cur = conn.cursor()
     cur.execute("""
-        INSERT INTO sac_mensagens (ticket_id, autor_tipo, autor_id, autor_nome, midia_tipo, file_id, conteudo, origem_msg_id)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-    """, (ticket_id, autor_tipo, autor_id, autor_nome, midia_tipo, file_id, conteudo or "", origem_msg_id))
+        INSERT INTO sac_mensagens (
+            ticket_id, autor_tipo, autor_id, autor_nome, midia_tipo, file_id,
+            conteudo, origem_msg_id, reply_to_msg_id, reply_autor, reply_trecho
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+    """, (
+        ticket_id,
+        autor_tipo,
+        autor_id,
+        autor_nome,
+        midia_tipo,
+        file_id,
+        conteudo or "",
+        origem_msg_id,
+        reply_to_msg_id,
+        reply_autor,
+        reply_trecho,
+    ))
     conn.commit()
     cur.close()
     conn.close()
@@ -783,9 +903,11 @@ def listar_mensagens_ticket(ticket_id: int, limite: int | None = None) -> list[d
     cur = conn.cursor()
     if limite:
         cur.execute("""
-            SELECT id, autor_tipo, autor_id, autor_nome, midia_tipo, file_id, conteudo, origem_msg_id, criado_em
+            SELECT id, autor_tipo, autor_id, autor_nome, midia_tipo, file_id, conteudo,
+                   origem_msg_id, reply_to_msg_id, reply_autor, reply_trecho, criado_em
             FROM (
-                SELECT id, autor_tipo, autor_id, autor_nome, midia_tipo, file_id, conteudo, origem_msg_id, criado_em
+                SELECT id, autor_tipo, autor_id, autor_nome, midia_tipo, file_id, conteudo,
+                       origem_msg_id, reply_to_msg_id, reply_autor, reply_trecho, criado_em
                 FROM sac_mensagens
                 WHERE ticket_id = %s
                 ORDER BY id DESC
@@ -795,7 +917,8 @@ def listar_mensagens_ticket(ticket_id: int, limite: int | None = None) -> list[d
         """, (ticket_id, limite))
     else:
         cur.execute("""
-            SELECT id, autor_tipo, autor_id, autor_nome, midia_tipo, file_id, conteudo, origem_msg_id, criado_em
+            SELECT id, autor_tipo, autor_id, autor_nome, midia_tipo, file_id, conteudo,
+                   origem_msg_id, reply_to_msg_id, reply_autor, reply_trecho, criado_em
             FROM sac_mensagens
             WHERE ticket_id = %s
             ORDER BY id ASC
@@ -813,7 +936,10 @@ def listar_mensagens_ticket(ticket_id: int, limite: int | None = None) -> list[d
             "file_id": r[5],
             "conteudo": r[6],
             "origem_msg_id": r[7],
-            "criado_em": r[8],
+            "reply_to_msg_id": r[8],
+            "reply_autor": r[9],
+            "reply_trecho": r[10],
+            "criado_em": r[11],
         }
         for r in rows
     ]
@@ -855,7 +981,8 @@ def encerrar_ticket_no_banco(
         """, (ticket_id, encerrado_por, f"Ticket encerrado por {papel_encerramento}."))
 
         cur.execute("""
-            SELECT id, autor_tipo, autor_id, autor_nome, midia_tipo, file_id, conteudo, criado_em
+            SELECT id, autor_tipo, autor_id, autor_nome, midia_tipo, file_id, conteudo,
+                   origem_msg_id, reply_to_msg_id, reply_autor, reply_trecho, criado_em
             FROM sac_mensagens
             WHERE ticket_id = %s
             ORDER BY id ASC
@@ -901,7 +1028,11 @@ def encerrar_ticket_no_banco(
             "midia_tipo": r[4],
             "file_id": r[5],
             "conteudo": r[6],
-            "criado_em": r[7],
+            "origem_msg_id": r[7],
+            "reply_to_msg_id": r[8],
+            "reply_autor": r[9],
+            "reply_trecho": r[10],
+            "criado_em": r[11],
         }
         for r in rows
     ]
@@ -924,6 +1055,11 @@ def montar_html_arquivo_ticket(
     total_msgs = sum(1 for m in mensagens if m["autor_tipo"] != "sistema")
     total_midias = sum(1 for m in mensagens if m["autor_tipo"] != "sistema" and m["midia_tipo"] != "text")
 
+    origem_para_dom: dict[int, str] = {}
+    for m in mensagens:
+        if m["autor_tipo"] != "sistema" and m.get("origem_msg_id"):
+            origem_para_dom[m["origem_msg_id"]] = f"msg-{m['id']}"
+
     blocos_chat = []
     galeria_items = []
 
@@ -944,6 +1080,29 @@ def montar_html_arquivo_ticket(
         lado_cls = "msg-cli" if is_cliente else "msg-atd"
         tag_papel = "JOGADOR" if is_cliente else "EQUIPE"
         nome_exibir = info["apelido_cli"] if is_cliente else m["autor_nome"]
+
+        reply_html = ""
+        reply_autor = m.get("reply_autor")
+        reply_trecho = m.get("reply_trecho")
+        if reply_autor or reply_trecho:
+            alvo_dom = origem_para_dom.get(m.get("reply_to_msg_id"))
+            autor_label = e(reply_autor) if reply_autor else "Mensagem anterior"
+            trecho_label = e(reply_trecho) if reply_trecho else ""
+            if alvo_dom:
+                reply_html = (
+                    f'<a class="reply-quote reply-link" href="#{alvo_dom}" '
+                    f'onclick="irParaMensagem(event, \'{alvo_dom}\')">'
+                    f'<div class="reply-author">↪️ Respondendo a <b>{autor_label}</b></div>'
+                    f'<div class="reply-text">{trecho_label}</div>'
+                    f'</a>'
+                )
+            else:
+                reply_html = (
+                    f'<div class="reply-quote">'
+                    f'<div class="reply-author">↪️ Respondendo a <b>{autor_label}</b></div>'
+                    f'<div class="reply-text">{trecho_label}</div>'
+                    f'</div>'
+                )
 
         midia_html = ""
         if midia_tipo != "text":
@@ -1015,7 +1174,7 @@ def montar_html_arquivo_ticket(
         bubble_cls = "bubble bubble-pdf" if eh_pdf else "bubble"
         corpo_msg = f'<div class="msg-text">{texto_html}</div>' if texto_html else ""
         blocos_chat.append(f"""
-        <div class="msg-row {lado_cls}">
+        <div id="msg-{m['id']}" class="msg-row {lado_cls}">
             <div class="{bubble_cls}">
                 <div class="msg-head">
                     <span class="badge">{tag_papel}</span>
@@ -1023,6 +1182,7 @@ def montar_html_arquivo_ticket(
                     <span class="uid">(ID {e(str(m['autor_id'] or '-'))})</span>
                     <span class="time">{e(ts)}</span>
                 </div>
+                {reply_html}
                 {midia_html}
                 {corpo_msg}
             </div>
@@ -1110,7 +1270,10 @@ def montar_html_arquivo_ticket(
     padding: 4px 12px;
     border-radius: 999px;
   }}
-  .msg-row {{ display: flex; width: 100%; }}
+  .msg-row {{ display: flex; width: 100%; border-radius: 12px; transition: box-shadow 0.25s ease; }}
+  .msg-row.msg-highlight .bubble {{
+    box-shadow: 0 0 0 2px var(--accent);
+  }}
   .msg-cli {{ justify-content: flex-start; }}
   .msg-atd {{ justify-content: flex-end; }}
   .bubble {{
@@ -1143,6 +1306,29 @@ def montar_html_arquivo_ticket(
   .author {{ font-weight: 700; color: #fff; }}
   .uid, .time {{ color: var(--muted); font-size: 11px; }}
   .time {{ margin-left: auto; }}
+  .reply-quote {{
+    display: block;
+    border-left: 3px solid var(--accent);
+    background: rgba(255, 255, 255, 0.05);
+    border-radius: 6px;
+    padding: 6px 10px;
+    margin-bottom: 8px;
+    text-decoration: none;
+    color: inherit;
+  }}
+  .reply-link:hover {{
+    background: rgba(88, 166, 255, 0.12);
+  }}
+  .reply-author {{
+    font-size: 11.5px;
+    color: var(--accent);
+    margin-bottom: 2px;
+  }}
+  .reply-text {{
+    font-size: 12.5px;
+    color: var(--muted);
+    word-break: break-word;
+  }}
   .msg-text {{ font-size: 14px; word-break: break-word; }}
   .media-box {{ margin: 6px 0; }}
   .media-box img {{
@@ -1301,6 +1487,14 @@ def montar_html_arquivo_ticket(
 function abrirZoom(src) {{
   document.getElementById('lb-img').src = src;
   document.getElementById('lightbox').style.display = 'flex';
+}}
+function irParaMensagem(ev, domId) {{
+  const alvo = document.getElementById(domId);
+  if (!alvo) return;
+  ev.preventDefault();
+  alvo.scrollIntoView({{ behavior: 'smooth', block: 'center' }});
+  alvo.classList.add('msg-highlight');
+  setTimeout(() => alvo.classList.remove('msg-highlight'), 1800);
 }}
 function abrirPdfNovaAba(objId) {{
   const el = document.getElementById(objId);

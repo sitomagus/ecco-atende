@@ -35,12 +35,14 @@ from sac_store import (
     criar_schema_sac,
     definir_identificador,
     encerrar_ticket_no_banco,
+    formatar_trecho_reply,
     listar_atendentes_status,
     listar_mensagens_ticket,
     listar_tickets_fila,
     montar_html_arquivo_ticket,
     obter_atendente,
     obter_config_sac,
+    obter_contexto_reply_sac,
     obter_ctrl_msg_ticket,
     obter_destino_reacao_sac,
     obter_perfil_jogador_ecco,
@@ -304,6 +306,63 @@ def _extrair_conteudo_mensagem(msg) -> tuple[str, str | None, str]:
     return "text", None, msg.text or ""
 
 
+async def _resolver_reply_privado(
+    ticket_id: int | None,
+    msg: Message,
+    remetente_id: int,
+    remetente_nome: str,
+) -> dict | None:
+    """Resolve destino e prévia quando o usuário responde (Reply) a uma mensagem no PV."""
+    r_msg = msg.reply_to_message
+    if not r_msg:
+        return None
+
+    ctx_db = None
+    if ticket_id:
+        ctx_db = await asyncio.to_thread(
+            obter_contexto_reply_sac, ticket_id, msg.chat.id, r_msg.message_id
+        )
+
+    dest_chat_id = ctx_db["dest_chat_id"] if ctx_db else None
+    dest_msg_id = ctx_db["dest_msg_id"] if ctx_db else None
+    origem_msg_id = ctx_db["origem_msg_id"] if ctx_db else None
+    reply_autor = ctx_db["reply_autor"] if ctx_db else None
+    reply_trecho = ctx_db["reply_trecho"] if ctx_db else None
+
+    if not reply_trecho:
+        m_tipo, _, m_cont = _extrair_conteudo_mensagem(r_msg)
+        if r_msg.from_user and r_msg.from_user.is_bot and m_cont:
+            linhas = m_cont.splitlines()
+            if len(linhas) > 1 and (linhas[0].startswith("💠 ") or linhas[0].startswith("🫧 ")):
+                if not reply_autor:
+                    reply_autor = linhas[0].split("·")[0].lstrip("💠🫧 ").strip()
+                m_cont = "\n".join(linhas[1:]).strip()
+        if not reply_autor:
+            if r_msg.from_user and r_msg.from_user.id == remetente_id:
+                reply_autor = remetente_nome
+            else:
+                reply_autor = "Ecco-Atende"
+        reply_trecho = formatar_trecho_reply(m_tipo, m_cont)
+
+    return {
+        "dest_chat_id": dest_chat_id,
+        "dest_msg_id": dest_msg_id,
+        "origem_msg_id": origem_msg_id,
+        "reply_autor": reply_autor,
+        "reply_trecho": reply_trecho,
+    }
+
+
+def _anexar_reply_no_quote(quote_header: str, reply_ctx: dict | None) -> str:
+    if not reply_ctx or not reply_ctx.get("reply_trecho"):
+        return quote_header
+    autor = _esc(reply_ctx.get("reply_autor") or "Mensagem")
+    trecho = reply_ctx["reply_trecho"]
+    if len(trecho) > 100:
+        trecho = trecho[:99].rstrip() + "…"
+    return f"{quote_header}\n↪️ <i>Em resposta a <b>{autor}</b>: {_esc(trecho)}</i>"
+
+
 async def _baixar_midias_para_arquivo(bot, mensagens: list[dict]) -> dict[int, dict]:
     """Baixa imagens e anexos enviados durante o ticket para embutir direto no arquivo final."""
     resultado: dict[int, dict] = {}
@@ -369,57 +428,75 @@ async def _enviar_com_quote(
     file_id: str | None,
     conteudo: str,
     reply_markup=None,
+    reply_to_message_id: int | None = None,
 ) -> Message | None:
     """Envia a mensagem com cabeçalho em quote e retorna o objeto Message enviado (ou None se falhar)."""
     quote_block = f"<blockquote>{quote_header}</blockquote>"
     texto_esc = _esc(conteudo) if conteudo else ""
     corpo = f"{quote_block}\n{texto_esc}" if texto_esc else quote_block
 
-    async def _disparar(destino_id: int) -> Message:
+    async def _disparar(destino_id: int, target_reply_id: int | None) -> Message:
         if midia_tipo == "text":
             return await bot.send_message(
                 chat_id=destino_id,
                 text=corpo[:4090],
                 parse_mode="HTML",
                 reply_markup=reply_markup,
+                reply_to_message_id=target_reply_id,
             )
 
         if midia_tipo == "sticker":
-            await bot.send_message(chat_id=destino_id, text=quote_block, parse_mode="HTML", reply_markup=reply_markup)
-            return await bot.send_sticker(chat_id=destino_id, sticker=file_id)
+            await bot.send_message(
+                chat_id=destino_id,
+                text=quote_block,
+                parse_mode="HTML",
+                reply_markup=reply_markup,
+                reply_to_message_id=target_reply_id,
+            )
+            return await bot.send_sticker(
+                chat_id=destino_id,
+                sticker=file_id,
+                reply_to_message_id=target_reply_id,
+            )
 
         legenda_curta = len(corpo) <= 1000
         caption_envio = corpo if legenda_curta else quote_block
 
         if midia_tipo == "photo":
-            sent = await bot.send_photo(chat_id=destino_id, photo=file_id, caption=caption_envio, parse_mode="HTML", reply_markup=reply_markup)
+            sent = await bot.send_photo(chat_id=destino_id, photo=file_id, caption=caption_envio, parse_mode="HTML", reply_markup=reply_markup, reply_to_message_id=target_reply_id)
         elif midia_tipo == "document":
-            sent = await bot.send_document(chat_id=destino_id, document=file_id, caption=caption_envio, parse_mode="HTML", reply_markup=reply_markup)
+            sent = await bot.send_document(chat_id=destino_id, document=file_id, caption=caption_envio, parse_mode="HTML", reply_markup=reply_markup, reply_to_message_id=target_reply_id)
         elif midia_tipo == "animation":
-            sent = await bot.send_animation(chat_id=destino_id, animation=file_id, caption=caption_envio, parse_mode="HTML", reply_markup=reply_markup)
+            sent = await bot.send_animation(chat_id=destino_id, animation=file_id, caption=caption_envio, parse_mode="HTML", reply_markup=reply_markup, reply_to_message_id=target_reply_id)
         elif midia_tipo == "video":
-            sent = await bot.send_video(chat_id=destino_id, video=file_id, caption=caption_envio, parse_mode="HTML", reply_markup=reply_markup)
+            sent = await bot.send_video(chat_id=destino_id, video=file_id, caption=caption_envio, parse_mode="HTML", reply_markup=reply_markup, reply_to_message_id=target_reply_id)
         elif midia_tipo == "voice":
-            sent = await bot.send_voice(chat_id=destino_id, voice=file_id, caption=caption_envio, parse_mode="HTML", reply_markup=reply_markup)
+            sent = await bot.send_voice(chat_id=destino_id, voice=file_id, caption=caption_envio, parse_mode="HTML", reply_markup=reply_markup, reply_to_message_id=target_reply_id)
         elif midia_tipo == "audio":
-            sent = await bot.send_audio(chat_id=destino_id, audio=file_id, caption=caption_envio, parse_mode="HTML", reply_markup=reply_markup)
+            sent = await bot.send_audio(chat_id=destino_id, audio=file_id, caption=caption_envio, parse_mode="HTML", reply_markup=reply_markup, reply_to_message_id=target_reply_id)
         else:
-            sent = await bot.send_message(chat_id=destino_id, text=corpo[:4090], parse_mode="HTML", reply_markup=reply_markup)
+            sent = await bot.send_message(chat_id=destino_id, text=corpo[:4090], parse_mode="HTML", reply_markup=reply_markup, reply_to_message_id=target_reply_id)
 
         if not legenda_curta and texto_esc:
             await bot.send_message(chat_id=destino_id, text=texto_esc[:4090], parse_mode="HTML")
         return sent
 
     try:
-        return await _disparar(chat_id)
+        return await _disparar(chat_id, reply_to_message_id)
     except Exception as exc:
         novo_id = getattr(exc, "new_chat_id", None)
         if novo_id:
             await asyncio.to_thread(salvar_config_sac, "queue_chat_id", str(novo_id))
             try:
-                return await _disparar(novo_id)
+                return await _disparar(novo_id, None)
             except Exception as exc2:
                 print(f"⚠️ Falha após migração ({novo_id}): {exc2}", flush=True)
+                return None
+        if reply_to_message_id is not None:
+            try:
+                return await _disparar(chat_id, None)
+            except Exception as exc3:
+                print(f"⚠️ Falha ao enviar ({midia_tipo}) para {chat_id}: {exc3}", flush=True)
                 return None
         print(f"⚠️ Falha ao enviar ({midia_tipo}) para {chat_id}: {exc}", flush=True)
         return None
@@ -1021,6 +1098,9 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 item["midia_tipo"],
                 item["file_id"],
                 item.get("msg_id"),
+                item.get("reply_to_msg_id"),
+                item.get("reply_autor"),
+                item.get("reply_trecho"),
             )
 
         await _atualizar_barra_controle(context.bot, ticket_id, uid, "cliente")
@@ -1164,13 +1244,29 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
 
         historico = await asyncio.to_thread(listar_mensagens_ticket, ticket_id)
+        mapa_origem_para_atd: dict[int, int] = {}
         for m in historico:
             if m["autor_tipo"] == "cliente":
-                header = f"🫧 <b>{_esc(apelido_cli)}</b> · {_esc(user_cli)}"
+                header = _anexar_reply_no_quote(
+                    f"🫧 <b>{_esc(apelido_cli)}</b> · {_esc(user_cli)}",
+                    m if m.get("reply_trecho") else None,
+                )
+                target_reply = (
+                    mapa_origem_para_atd.get(m["reply_to_msg_id"])
+                    if m.get("reply_to_msg_id")
+                    else None
+                )
                 sent_msg = await _enviar_com_quote(
-                    context.bot, uid, header, m["midia_tipo"], m["file_id"], m["conteudo"]
+                    context.bot,
+                    uid,
+                    header,
+                    m["midia_tipo"],
+                    m["file_id"],
+                    m["conteudo"],
+                    reply_to_message_id=target_reply,
                 )
                 if sent_msg and m.get("origem_msg_id"):
+                    mapa_origem_para_atd[m["origem_msg_id"]] = sent_msg.message_id
                     await asyncio.to_thread(
                         salvar_link_mensagem_sac,
                         ticket_id,
@@ -1608,6 +1704,9 @@ async def handler_mensagem_privada(update: Update, context: ContextTypes.DEFAULT
             return
 
         midia_tipo, file_id, conteudo = _extrair_conteudo_mensagem(msg)
+        reply_ctx = await _resolver_reply_privado(
+            tk_ativo["id"], msg, user.id, atd["identificador"]
+        )
         await asyncio.to_thread(
             registrar_mensagem_sac,
             tk_ativo["id"],
@@ -1618,10 +1717,27 @@ async def handler_mensagem_privada(update: Update, context: ContextTypes.DEFAULT
             midia_tipo,
             file_id,
             msg.message_id,
+            reply_ctx["origem_msg_id"] if reply_ctx else None,
+            reply_ctx["reply_autor"] if reply_ctx else None,
+            reply_ctx["reply_trecho"] if reply_ctx else None,
         )
-        header = f"💠 <b>{_esc(atd['identificador'])}</b> · Ecco-Atende"
+        header = _anexar_reply_no_quote(
+            f"💠 <b>{_esc(atd['identificador'])}</b> · Ecco-Atende",
+            reply_ctx,
+        )
+        target_reply_id = (
+            reply_ctx["dest_msg_id"]
+            if reply_ctx and reply_ctx.get("dest_chat_id") == tk_ativo["cliente_id"]
+            else None
+        )
         sent_msg = await _enviar_com_quote(
-            context.bot, tk_ativo["cliente_id"], header, midia_tipo, file_id, conteudo
+            context.bot,
+            tk_ativo["cliente_id"],
+            header,
+            midia_tipo,
+            file_id,
+            conteudo,
+            reply_to_message_id=target_reply_id,
         )
         if not sent_msg:
             await msg.reply_text("⚠️ Não foi possível entregar ao jogador (ele pode ter bloqueado o bot).")
@@ -1642,6 +1758,10 @@ async def handler_mensagem_privada(update: Update, context: ContextTypes.DEFAULT
     tk_cli = await asyncio.to_thread(obter_ticket_cliente, user.id)
     if not tk_cli:
         midia_tipo, file_id, conteudo = _extrair_conteudo_mensagem(msg)
+        apelido_cli, _ = await asyncio.to_thread(
+            obter_perfil_jogador_ecco, user.id, user.username or ""
+        )
+        reply_ctx = await _resolver_reply_privado(None, msg, user.id, apelido_cli)
         rascunhos = context.user_data.setdefault("rascunhos_ticket", [])
         if len(rascunhos) < 10:
             rascunhos.append({
@@ -1649,6 +1769,9 @@ async def handler_mensagem_privada(update: Update, context: ContextTypes.DEFAULT
                 "file_id": file_id,
                 "conteudo": conteudo,
                 "msg_id": msg.message_id,
+                "reply_to_msg_id": msg.reply_to_message.message_id if msg.reply_to_message else None,
+                "reply_autor": reply_ctx["reply_autor"] if reply_ctx else None,
+                "reply_trecho": reply_ctx["reply_trecho"] if reply_ctx else None,
             })
         if len(rascunhos) == 1:
             await cmd_start(update, context)
@@ -1658,6 +1781,9 @@ async def handler_mensagem_privada(update: Update, context: ContextTypes.DEFAULT
         obter_perfil_jogador_ecco, user.id, user.username or ""
     )
     midia_tipo, file_id, conteudo = _extrair_conteudo_mensagem(msg)
+    reply_ctx = await _resolver_reply_privado(
+        tk_cli["id"], msg, user.id, apelido_cli
+    )
     await asyncio.to_thread(
         registrar_mensagem_sac,
         tk_cli["id"],
@@ -1668,12 +1794,29 @@ async def handler_mensagem_privada(update: Update, context: ContextTypes.DEFAULT
         midia_tipo,
         file_id,
         msg.message_id,
+        reply_ctx["origem_msg_id"] if reply_ctx else None,
+        reply_ctx["reply_autor"] if reply_ctx else None,
+        reply_ctx["reply_trecho"] if reply_ctx else None,
     )
 
     if tk_cli["status"] == "em_atendimento" and tk_cli["atendente_id"]:
-        header = f"🫧 <b>{_esc(apelido_cli)}</b> · {_esc(user_cli)}"
+        header = _anexar_reply_no_quote(
+            f"🫧 <b>{_esc(apelido_cli)}</b> · {_esc(user_cli)}",
+            reply_ctx,
+        )
+        target_reply_id = (
+            reply_ctx["dest_msg_id"]
+            if reply_ctx and reply_ctx.get("dest_chat_id") == tk_cli["atendente_id"]
+            else None
+        )
         sent_msg = await _enviar_com_quote(
-            context.bot, tk_cli["atendente_id"], header, midia_tipo, file_id, conteudo
+            context.bot,
+            tk_cli["atendente_id"],
+            header,
+            midia_tipo,
+            file_id,
+            conteudo,
+            reply_to_message_id=target_reply_id,
         )
         if sent_msg:
             await asyncio.to_thread(
