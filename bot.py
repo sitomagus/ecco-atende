@@ -341,9 +341,13 @@ async def _baixar_midias_para_arquivo(bot, mensagens: list[dict]) -> dict[int, d
                 mime = mimetypes.guess_type(file_path)[0] or "audio/mpeg"
             else:
                 mime = mimetypes.guess_type(file_path)[0] or "application/octet-stream"
+                if ext == ".pdf" or raw.startswith(b"%PDF-"):
+                    mime = "application/pdf"
 
             b64 = base64.b64encode(raw).decode("ascii")
             nome_arq = os.path.basename(file_path) if file_path else f"anexo_{msg_db_id}{ext or ''}"
+            if mime == "application/pdf" and not nome_arq.lower().endswith(".pdf"):
+                nome_arq = f"{nome_arq}.pdf"
             resultado[msg_db_id] = {
                 "data_uri": f"data:{mime};base64,{b64}",
                 "mime": mime,

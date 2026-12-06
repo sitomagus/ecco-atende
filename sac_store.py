@@ -951,6 +951,25 @@ def montar_html_arquivo_ticket(
                         f'<div class="media-cap">🎧 {e(midia_tipo.upper())}</div>'
                         f'</div>'
                     )
+                elif mime == "application/pdf" or arq_nome.lower().endswith(".pdf"):
+                    pdf_dom_id = f"pdf-msg-{m['id']}"
+                    midia_html = (
+                        f'<div class="pdf-box">'
+                        f'<div class="pdf-bar">'
+                        f'<span class="pdf-name">📄 {e(arq_nome)}</span>'
+                        f'<div class="pdf-actions">'
+                        f'<button type="button" class="pdf-btn" onclick="abrirPdfNovaAba(\'{pdf_dom_id}\')">🔍 Tela cheia</button>'
+                        f'<a class="pdf-btn pdf-btn-dl" download="{e(arq_nome)}" href="{data_uri}">📥 Baixar PDF</a>'
+                        f'</div>'
+                        f'</div>'
+                        f'<object id="{pdf_dom_id}" data="{data_uri}#view=FitH" type="application/pdf" class="pdf-frame">'
+                        f'<div class="pdf-fallback">'
+                        f'<p>Este navegador não exibe PDF embutido diretamente na página.</p>'
+                        f'<a class="dl-btn" download="{e(arq_nome)}" href="{data_uri}">📥 Baixar {e(arq_nome)}</a>'
+                        f'</div>'
+                        f'</object>'
+                        f'</div>'
+                    )
                 else:
                     midia_html = (
                         f'<div class="media-box">'
@@ -964,10 +983,12 @@ def montar_html_arquivo_ticket(
                     f'· FileID: <code>{e(m.get("file_id") or "-")}</code></div>'
                 )
 
+        eh_pdf = bool(midia_html and 'class="pdf-box"' in midia_html)
+        bubble_cls = "bubble bubble-pdf" if eh_pdf else "bubble"
         corpo_msg = f'<div class="msg-text">{texto_html}</div>' if texto_html else ""
         blocos_chat.append(f"""
         <div class="msg-row {lado_cls}">
-            <div class="bubble">
+            <div class="{bubble_cls}">
                 <div class="msg-head">
                     <span class="badge">{tag_papel}</span>
                     <span class="author">{e(nome_exibir)}</span>
@@ -1070,6 +1091,10 @@ def montar_html_arquivo_ticket(
     padding: 10px 14px;
     border: 1px solid var(--border);
   }}
+  .bubble-pdf {{
+    width: 100%;
+    max-width: 94%;
+  }}
   .msg-cli .bubble {{ background: var(--cli-bg); border-color: var(--cli-border); }}
   .msg-atd .bubble {{ background: var(--atd-bg); border-color: var(--atd-border); }}
   .msg-head {{
@@ -1119,6 +1144,64 @@ def montar_html_arquivo_ticket(
     border-radius: 6px;
     font-size: 13px;
     font-weight: 600;
+  }}
+  .pdf-box {{
+    margin: 8px 0;
+    border: 1px solid rgba(255,255,255,0.16);
+    border-radius: 10px;
+    overflow: hidden;
+    background: #0d1117;
+  }}
+  .pdf-bar {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 12px;
+    background: #161b22;
+    border-bottom: 1px solid var(--border);
+  }}
+  .pdf-name {{
+    font-size: 13px;
+    font-weight: 600;
+    color: #fff;
+    word-break: break-all;
+  }}
+  .pdf-actions {{
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }}
+  .pdf-btn {{
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 5px 10px;
+    background: #21262d;
+    color: #e6edf3;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    text-decoration: none;
+    cursor: pointer;
+  }}
+  .pdf-btn:hover {{ background: #30363d; }}
+  .pdf-btn-dl {{ background: #238636; border-color: #2ea043; color: #fff; }}
+  .pdf-btn-dl:hover {{ background: #2ea043; }}
+  .pdf-frame {{
+    width: 100%;
+    height: 580px;
+    border: 0;
+    display: block;
+    background: #1e242c;
+  }}
+  .pdf-fallback {{
+    padding: 18px;
+    text-align: center;
+    color: var(--muted);
+    font-size: 13px;
   }}
   .gallery-sec {{
     margin-top: 22px;
@@ -1190,6 +1273,22 @@ def montar_html_arquivo_ticket(
 function abrirZoom(src) {{
   document.getElementById('lb-img').src = src;
   document.getElementById('lightbox').style.display = 'flex';
+}}
+function abrirPdfNovaAba(objId) {{
+  const el = document.getElementById(objId);
+  if (!el) return;
+  const rawData = el.getAttribute('data') || '';
+  const base64Part = rawData.split(',')[1];
+  if (!base64Part) return;
+  const cleanB64 = base64Part.split('#')[0];
+  const byteChars = atob(cleanB64);
+  const byteNumbers = new Array(byteChars.length);
+  for (let i = 0; i < byteChars.length; i++) {{
+    byteNumbers[i] = byteChars.charCodeAt(i);
+  }}
+  const blob = new Blob([new Uint8Array(byteNumbers)], {{ type: 'application/pdf' }});
+  const blobUrl = URL.createObjectURL(blob);
+  window.open(blobUrl, '_blank');
 }}
 </script>
 </body>
