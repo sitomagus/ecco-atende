@@ -1,1328 +1,1062 @@
-import base64
-import html as html_lib
-import io
 import os
-import re
-import time
-from zoneinfo import ZoneInfo
-import psycopg2
-from psycopg2.pool import PoolError, ThreadedConnectionPool
+import json
+import html
+import hashlib
+from datetime import datetime, timezone, timedelta
+from typing import Optional, Dict, Any, List, Tuple
 
-TZ_ATENDE = ZoneInfo("America/Sao_Paulo")
+import psycopg
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 
-CATEGORIAS_ATENDE = {
-    "sac": "🫧 SAC / Dúvidas",
-    "pagamentos": "💳 Comprovante de Pagamento",
-    "denuncia": "🛡️ Denúncia",
-    "sugestao": "💡 Sugestão",
-}
-
-CATEGORIAS_CURTAS = {
-    "sac": "🫧 SAC",
-    "pagamentos": "💳 Pagamentos",
-    "denuncia": "🛡️ Denúncia",
-    "sugestao": "💡 Sugestão",
-}
-
-CATEGORIAS_SLUG = {
-    "sac": "SAC_Duvidas",
-    "pagamentos": "Comprovante_Pagamento",
-    "denuncia": "Denuncia",
-    "sugestao": "Sugestao",
-}
-
-DB_POOL: ThreadedConnectionPool | None = None
+BRT = timezone(timedelta(hours=-3))
 
 
-class _PooledConn:
-    def __init__(self, pool: ThreadedConnectionPool | None, conn, pooled: bool = True):
-        self._pool = pool
-        self._conn = conn
-        self._pooled = pooled
-        self._returned = False
-
-    def cursor(self, *args, **kwargs):
-        return self._conn.cursor(*args, **kwargs)
-
-    def commit(self):
-        self._conn.commit()
-
-    def rollback(self):
-        self._conn.rollback()
-
-    def close(self):
-        if self._returned:
-            return
-        self._returned = True
-        if not self._pooled or self._pool is None:
-            try:
-                self._conn.close()
-            except Exception:
-                pass
-            return
-        try:
-            if self._conn.closed != 0:
-                self._pool.putconn(self._conn, close=True)
-            else:
-                self._conn.rollback()
-                self._pool.putconn(self._conn)
-        except Exception:
-            try:
-                self._pool.putconn(self._conn, close=True)
-            except Exception:
-                pass
+def _normalize_db_url(url: str) -> str:
+    if url.startswith("postgres://"):
+        return "postgresql://" + url[len("postgres://"):]
+    return url
 
 
-def init_pool():
-    global DB_POOL
-    if DB_POOL is None:
-        dsn = os.environ["DATABASE_URL"].strip()
-        DB_POOL = ThreadedConnectionPool(
-            minconn=1,
-            maxconn=4,
-            dsn=dsn,
-            connect_timeout=10,
-            keepalives=1,
-            keepalives_idle=30,
-            keepalives_interval=10,
-            keepalives_count=5,
+def formatar_data_br(dt: Optional[datetime]) -> str:
+    if not dt:
+        return "—"
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(BRT).strftime("%d/%m/%Y %H:%M:%S")
+
+
+def formatar_hora_br(dt: Optional[datetime]) -> str:
+    if not dt:
+        return ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(BRT).strftime("%H:%M")
+
+
+def gerar_codigo_atendente(user_id: int) -> str:
+    digest = hashlib.sha256(f"ecco-atende-{user_id}".encode("utf-8")).hexdigest()[:4].upper()
+    return f"Atendente #{digest}"
+
+
+def gerar_preview_mensagem(
+    tipo_conteudo: str,
+    texto: Optional[str] = None,
+    arquivo_nome: Optional[str] = None,
+    limite: int = 110,
+) -> str:
+    icones = {
+        "foto": "📷 Foto",
+        "documento": f"📄 {arquivo_nome or 'Documento'}",
+        "audio": f"🎵 {arquivo_nome or 'Áudio'}",
+        "voz": "🎙️ Mensagem de voz",
+        "video": "🎬 Vídeo",
+        "sticker": "🎭 Sticker",
+        "animacao": "🎞️ GIF",
+    }
+    prefixo = icones.get(tipo_conteudo, "")
+    corpo = (texto or "").strip().replace("\n", " ")
+
+    if prefixo and corpo:
+        resumo = f"{prefixo} — {corpo}"
+    elif prefixo:
+        resumo = prefixo
+    elif corpo:
+        resumo = corpo
+    else:
+        resumo = "Mensagem"
+
+    if len(resumo) > limite:
+        return resumo[: limite - 1].rstrip() + "…"
+    return resumo
+
+
+class SacStore:
+    def __init__(self, database_url: Optional[str] = None):
+        raw_url = database_url or os.getenv("DATABASE_URL", "")
+        if not raw_url:
+            raise RuntimeError("DATABASE_URL não configurada.")
+        self.db_url = _normalize_db_url(raw_url)
+        self.pool = ConnectionPool(
+            conninfo=self.db_url,
+            min_size=1,
+            max_size=5,
+            kwargs={"autocommit": True, "row_factory": dict_row},
         )
 
-
-def get_db():
-    init_pool()
-    for _ in range(3):
-        try:
-            conn = DB_POOL.getconn()
-        except PoolError:
-            time.sleep(0.15)
-            continue
-
-        try:
-            if conn.closed != 0:
-                DB_POOL.putconn(conn, close=True)
-                continue
+    def init_db(self) -> None:
+        with self.pool.connection() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT 1")
-            conn.rollback()
-            return _PooledConn(DB_POOL, conn, pooled=True)
-        except Exception:
-            try:
-                DB_POOL.putconn(conn, close=True)
-            except Exception:
-                pass
-
-    raw = psycopg2.connect(
-        os.environ["DATABASE_URL"].strip(),
-        connect_timeout=10,
-        keepalives=1,
-        keepalives_idle=30,
-        keepalives_interval=10,
-        keepalives_count=5,
-    )
-    return _PooledConn(None, raw, pooled=False)
-
-
-def criar_schema_sac():
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS sac_atendentes (
-            user_id BIGINT PRIMARY KEY,
-            identificador TEXT UNIQUE,
-            ativo BOOLEAN NOT NULL DEFAULT TRUE,
-            adicionado_por BIGINT,
-            criado_em TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        );
-
-        CREATE TABLE IF NOT EXISTS sac_tickets (
-            id SERIAL PRIMARY KEY,
-            cliente_id BIGINT NOT NULL,
-            categoria TEXT NOT NULL DEFAULT 'sac',
-            status TEXT NOT NULL DEFAULT 'aberto'
-                CHECK (status IN ('aberto', 'em_atendimento', 'fechado')),
-            atendente_id BIGINT REFERENCES sac_atendentes(user_id) ON DELETE SET NULL,
-            queue_chat_id BIGINT,
-            queue_msg_id BIGINT,
-            criado_em TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            aceito_em TIMESTAMPTZ,
-            fechado_em TIMESTAMPTZ,
-            fechado_por BIGINT
-        );
-
-        ALTER TABLE sac_tickets
-            ADD COLUMN IF NOT EXISTS queue_chat_id BIGINT;
-        ALTER TABLE sac_tickets
-            ADD COLUMN IF NOT EXISTS queue_msg_id BIGINT;
-        ALTER TABLE sac_tickets
-            ADD COLUMN IF NOT EXISTS cli_ctrl_msg_id BIGINT;
-        ALTER TABLE sac_tickets
-            ADD COLUMN IF NOT EXISTS atd_ctrl_msg_id BIGINT;
-
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_sac_ticket_cliente_ativo
-            ON sac_tickets (cliente_id)
-            WHERE status IN ('aberto', 'em_atendimento');
-
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_sac_ticket_atendente_ativo
-            ON sac_tickets (atendente_id)
-            WHERE status = 'em_atendimento' AND atendente_id IS NOT NULL;
-
-        CREATE TABLE IF NOT EXISTS sac_mensagens (
-            id SERIAL PRIMARY KEY,
-            ticket_id INTEGER NOT NULL REFERENCES sac_tickets(id) ON DELETE CASCADE,
-            autor_tipo TEXT NOT NULL CHECK (autor_tipo IN ('cliente', 'atendente', 'sistema')),
-            autor_id BIGINT,
-            autor_nome TEXT NOT NULL,
-            midia_tipo TEXT NOT NULL DEFAULT 'text',
-            file_id TEXT,
-            conteudo TEXT NOT NULL DEFAULT '',
-            origem_msg_id BIGINT,
-            criado_em TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        );
-
-        ALTER TABLE sac_mensagens
-            ADD COLUMN IF NOT EXISTS origem_msg_id BIGINT;
-
-        CREATE INDEX IF NOT EXISTS idx_sac_mensagens_ticket
-            ON sac_mensagens (ticket_id, id);
-
-        CREATE TABLE IF NOT EXISTS sac_msg_links (
-            id SERIAL PRIMARY KEY,
-            ticket_id INTEGER NOT NULL REFERENCES sac_tickets(id) ON DELETE CASCADE,
-            cli_chat_id BIGINT NOT NULL,
-            cli_msg_id BIGINT NOT NULL,
-            atd_chat_id BIGINT NOT NULL,
-            atd_msg_id BIGINT NOT NULL,
-            criado_em TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_sac_msg_links_cli
-            ON sac_msg_links (cli_chat_id, cli_msg_id);
-
-        CREATE INDEX IF NOT EXISTS idx_sac_msg_links_atd
-            ON sac_msg_links (atd_chat_id, atd_msg_id);
-
-        CREATE TABLE IF NOT EXISTS sac_config (
-            chave TEXT PRIMARY KEY,
-            valor TEXT NOT NULL
-        );
-    """)
-    conn.commit()
-    cur.close()
-    conn.close()
-
-
-def salvar_msg_fila_ticket(ticket_id: int, chat_id: int, message_id: int):
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("""
-        UPDATE sac_tickets
-        SET queue_chat_id = %s, queue_msg_id = %s
-        WHERE id = %s
-    """, (chat_id, message_id, ticket_id))
-    conn.commit()
-    cur.close()
-    conn.close()
-
-
-def obter_ctrl_msg_ticket(ticket_id: int, papel: str) -> int | None:
-    col = "cli_ctrl_msg_id" if papel == "cliente" else "atd_ctrl_msg_id"
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute(f"SELECT {col} FROM sac_tickets WHERE id = %s", (ticket_id,))
-    row = cur.fetchone()
-    cur.close()
-    conn.close()
-    return row[0] if row else None
-
-
-def salvar_ctrl_msg_ticket(ticket_id: int, papel: str, message_id: int | None):
-    col = "cli_ctrl_msg_id" if papel == "cliente" else "atd_ctrl_msg_id"
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute(f"UPDATE sac_tickets SET {col} = %s WHERE id = %s", (message_id, ticket_id))
-    conn.commit()
-    cur.close()
-    conn.close()
-
-
-def salvar_link_mensagem_sac(
-    ticket_id: int,
-    cli_chat_id: int,
-    cli_msg_id: int,
-    atd_chat_id: int,
-    atd_msg_id: int,
-):
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("""
-        INSERT INTO sac_msg_links (ticket_id, cli_chat_id, cli_msg_id, atd_chat_id, atd_msg_id)
-        VALUES (%s, %s, %s, %s, %s)
-    """, (ticket_id, cli_chat_id, cli_msg_id, atd_chat_id, atd_msg_id))
-    conn.commit()
-    cur.close()
-    conn.close()
-
-
-def obter_destino_reacao_sac(chat_id: int, message_id: int) -> tuple[int, int] | None:
-    """Dado um chat privado e message_id onde ocorreu uma reação, retorna (dest_chat_id, dest_msg_id)."""
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("""
-        SELECT l.cli_chat_id, l.cli_msg_id, l.atd_chat_id, l.atd_msg_id
-        FROM sac_msg_links l
-        JOIN sac_tickets t ON t.id = l.ticket_id
-        WHERE t.status IN ('aberto', 'em_atendimento')
-          AND (
-              (l.cli_chat_id = %s AND l.cli_msg_id = %s)
-              OR (l.atd_chat_id = %s AND l.atd_msg_id = %s)
-          )
-        ORDER BY l.id DESC
-        LIMIT 1
-    """, (chat_id, message_id, chat_id, message_id))
-    row = cur.fetchone()
-    cur.close()
-    conn.close()
-    if not row:
-        return None
-    cli_chat_id, cli_msg_id, atd_chat_id, atd_msg_id = row
-    if cli_chat_id == chat_id and cli_msg_id == message_id:
-        return atd_chat_id, atd_msg_id
-    return cli_chat_id, cli_msg_id
-
-
-def salvar_config_sac(chave: str, valor: str):
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("""
-        INSERT INTO sac_config (chave, valor)
-        VALUES (%s, %s)
-        ON CONFLICT (chave) DO UPDATE SET valor = EXCLUDED.valor
-    """, (chave, str(valor)))
-    conn.commit()
-    cur.close()
-    conn.close()
-
-
-def obter_config_sac(chave: str) -> str | None:
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("SELECT valor FROM sac_config WHERE chave = %s", (chave,))
-    row = cur.fetchone()
-    cur.close()
-    conn.close()
-    return row[0] if row else None
-
-
-def obter_perfil_jogador_ecco(user_id: int, fallback_username: str = "") -> tuple[str, str]:
-    """Lê o apelido fixo e @username da tabela usuarios do Ecco-Mix no mesmo banco."""
-    row = None
-    conn = get_db()
-    cur = conn.cursor()
-    try:
-        cur.execute("SELECT apelido, username FROM usuarios WHERE user_id = %s", (user_id,))
-        row = cur.fetchone()
-    except Exception:
-        conn.rollback()
-    finally:
-        cur.close()
-        conn.close()
-
-    uname = (fallback_username or "").lstrip("@").strip()
-    if row:
-        apelido_db, uname_db = row
-        if not uname and uname_db:
-            uname = uname_db.lstrip("@").strip()
-        if apelido_db and apelido_db.strip():
-            return apelido_db.strip(), (f"@{uname}" if uname else "sem @")
-
-    apelido_padrao = f"@{uname}" if uname else f"Mixer #{str(user_id)[-4:]}"
-    return apelido_padrao, (f"@{uname}" if uname else "sem @")
-
-
-def validar_identificador(texto: str) -> tuple[bool, str]:
-    limpo = re.sub(r"\s+", " ", (texto or "").strip())
-    if len(limpo) < 2 or len(limpo) > 24:
-        return False, "O identificador precisa ter entre 2 e 24 caracteres."
-    if any(ch in limpo for ch in ("@", "/", "<", ">")):
-        return False, "Não use @, barras ou símbolos HTML no identificador."
-    return True, limpo
-
-
-def adicionar_atendente(user_id: int, adicionado_por: int) -> str | None:
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("""
-        INSERT INTO sac_atendentes (user_id, ativo, adicionado_por)
-        VALUES (%s, TRUE, %s)
-        ON CONFLICT (user_id) DO UPDATE
-        SET ativo = TRUE, adicionado_por = EXCLUDED.adicionado_por
-        RETURNING identificador
-    """, (user_id, adicionado_por))
-    ident = cur.fetchone()[0]
-    conn.commit()
-    cur.close()
-    conn.close()
-    return ident
-
-
-def remover_atendente(user_id: int) -> bool:
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("SELECT 1 FROM sac_tickets WHERE atendente_id = %s AND status = 'em_atendimento'", (user_id,))
-    if cur.fetchone():
-        cur.close()
-        conn.close()
-        return False
-    cur.execute("UPDATE sac_atendentes SET ativo = FALSE WHERE user_id = %s", (user_id,))
-    ok = cur.rowcount > 0
-    conn.commit()
-    cur.close()
-    conn.close()
-    return ok
-
-
-def obter_atendente(user_id: int) -> dict | None:
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute(
-        "SELECT user_id, identificador, ativo FROM sac_atendentes WHERE user_id = %s",
-        (user_id,),
-    )
-    row = cur.fetchone()
-    cur.close()
-    conn.close()
-    if not row or not row[2]:
-        return None
-    return {"user_id": row[0], "identificador": row[1], "ativo": row[2]}
-
-
-def definir_identificador(user_id: int, identificador: str) -> tuple[bool, str]:
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute(
-        "SELECT 1 FROM sac_atendentes WHERE LOWER(TRIM(identificador)) = LOWER(TRIM(%s)) AND user_id <> %s",
-        (identificador, user_id),
-    )
-    if cur.fetchone():
-        cur.close()
-        conn.close()
-        return False, "Esse identificador já está em uso por outro membro da equipe. Escolha outro."
-
-    cur.execute(
-        "UPDATE sac_atendentes SET identificador = %s WHERE user_id = %s AND ativo = TRUE",
-        (identificador, user_id),
-    )
-    ok = cur.rowcount > 0
-    conn.commit()
-    cur.close()
-    conn.close()
-    return ok, (identificador if ok else "Você não está cadastrado como atendente ativo.")
-
-
-def listar_atendentes_status() -> list[dict]:
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("""
-        SELECT a.user_id, a.identificador, t.id AS ticket_ativo
-        FROM sac_atendentes a
-        LEFT JOIN sac_tickets t
-            ON t.atendente_id = a.user_id AND t.status = 'em_atendimento'
-        WHERE a.ativo = TRUE
-        ORDER BY a.identificador NULLS LAST, a.user_id
-    """)
-    rows = cur.fetchall()
-    cur.close()
-    conn.close()
-    return [{"user_id": r[0], "identificador": r[1], "ticket_ativo": r[2]} for r in rows]
-
-
-def listar_tickets_fila(categoria: str | None = None) -> list[dict]:
-    """Lista tickets abertos na fila ou em atendimento, opcionalmente filtrados por categoria."""
-    conn = get_db()
-    cur = conn.cursor()
-    if categoria and categoria != "todas":
-        cur.execute("""
-            SELECT t.id, t.cliente_id, t.categoria, t.status, t.atendente_id,
-                   t.criado_em, a.identificador
-            FROM sac_tickets t
-            LEFT JOIN sac_atendentes a ON a.user_id = t.atendente_id
-            WHERE t.status IN ('aberto', 'em_atendimento') AND t.categoria = %s
-            ORDER BY (t.status = 'aberto') DESC, t.id ASC
-        """, (categoria,))
-    else:
-        cur.execute("""
-            SELECT t.id, t.cliente_id, t.categoria, t.status, t.atendente_id,
-                   t.criado_em, a.identificador
-            FROM sac_tickets t
-            LEFT JOIN sac_atendentes a ON a.user_id = t.atendente_id
-            WHERE t.status IN ('aberto', 'em_atendimento')
-            ORDER BY (t.status = 'aberto') DESC, t.id ASC
-        """)
-    rows = cur.fetchall()
-    cur.close()
-    conn.close()
-
-    resultado = []
-    for r in rows:
-        apelido, uname = obter_perfil_jogador_ecco(r[1])
-        resultado.append({
-            "id": r[0],
-            "cliente_id": r[1],
-            "categoria": r[2],
-            "status": r[3],
-            "atendente_id": r[4],
-            "criado_em": r[5],
-            "atendente_identificador": r[6],
-            "apelido_cli": apelido,
-            "user_cli": uname,
-        })
-    return resultado
-
-
-def obter_ticket_por_id(ticket_id: int) -> dict | None:
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("""
-        SELECT t.id, t.cliente_id, t.categoria, t.status, t.atendente_id,
-               t.criado_em, a.identificador, t.queue_chat_id, t.queue_msg_id
-        FROM sac_tickets t
-        LEFT JOIN sac_atendentes a ON a.user_id = t.atendente_id
-        WHERE t.id = %s
-    """, (ticket_id,))
-    r = cur.fetchone()
-    cur.close()
-    conn.close()
-    if not r:
-        return None
-    apelido, uname = obter_perfil_jogador_ecco(r[1])
-    return {
-        "id": r[0],
-        "cliente_id": r[1],
-        "categoria": r[2],
-        "status": r[3],
-        "atendente_id": r[4],
-        "criado_em": r[5],
-        "atendente_identificador": r[6],
-        "queue_chat_id": r[7],
-        "queue_msg_id": r[8],
-        "apelido_cli": apelido,
-        "user_cli": uname,
-    }
-
-
-def contar_fila_por_categoria() -> dict[str, int]:
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("""
-        SELECT categoria, COUNT(*)
-        FROM sac_tickets
-        WHERE status = 'aberto'
-        GROUP BY categoria
-    """)
-    contagem = {k: 0 for k in CATEGORIAS_ATENDE}
-    for cat, total in cur.fetchall():
-        contagem[cat] = total
-    cur.close()
-    conn.close()
-    return contagem
-
-
-def obter_ticket_cliente(cliente_id: int) -> dict | None:
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("""
-        SELECT t.id, t.cliente_id, t.categoria, t.status, t.atendente_id, a.identificador
-        FROM sac_tickets t
-        LEFT JOIN sac_atendentes a ON a.user_id = t.atendente_id
-        WHERE t.cliente_id = %s AND t.status IN ('aberto', 'em_atendimento')
-        LIMIT 1
-    """, (cliente_id,))
-    row = cur.fetchone()
-    cur.close()
-    conn.close()
-    if not row:
-        return None
-    return {
-        "id": row[0],
-        "cliente_id": row[1],
-        "categoria": row[2],
-        "status": row[3],
-        "atendente_id": row[4],
-        "atendente_identificador": row[5] or "Ecco-Atende",
-    }
-
-
-def obter_ticket_atendente(atendente_id: int) -> dict | None:
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("""
-        SELECT t.id, t.cliente_id, t.categoria, t.status, t.atendente_id, a.identificador
-        FROM sac_tickets t
-        JOIN sac_atendentes a ON a.user_id = t.atendente_id
-        WHERE t.atendente_id = %s AND t.status = 'em_atendimento'
-        LIMIT 1
-    """, (atendente_id,))
-    row = cur.fetchone()
-    cur.close()
-    conn.close()
-    if not row:
-        return None
-    return {
-        "id": row[0],
-        "cliente_id": row[1],
-        "categoria": row[2],
-        "status": row[3],
-        "atendente_id": row[4],
-        "atendente_identificador": row[5] or "Ecco-Atende",
-    }
-
-
-def abrir_ticket(cliente_id: int, categoria: str, cliente_label: str) -> tuple[bool, dict]:
-    conn = get_db()
-    cur = conn.cursor()
-    try:
-        cur.execute("""
-            SELECT id, categoria, status FROM sac_tickets
-            WHERE cliente_id = %s AND status IN ('aberto', 'em_atendimento')
-            FOR UPDATE
-        """, (cliente_id,))
-        existente = cur.fetchone()
-        if existente:
-            conn.rollback()
-            return False, {"id": existente[0], "categoria": existente[1], "status": existente[2]}
-
-        cur.execute("""
-            INSERT INTO sac_tickets (cliente_id, categoria, status)
-            VALUES (%s, %s, 'aberto')
-            RETURNING id
-        """, (cliente_id, categoria))
-        ticket_id = cur.fetchone()[0]
-        cat_nome = CATEGORIAS_ATENDE.get(categoria, categoria)
-        cur.execute("""
-            INSERT INTO sac_mensagens (ticket_id, autor_tipo, autor_id, autor_nome, conteudo)
-            VALUES (%s, 'sistema', %s, 'SISTEMA', %s)
-        """, (ticket_id, cliente_id, f"Ticket #{ticket_id} aberto por {cliente_label} ({cat_nome})."))
-        conn.commit()
-        return True, {"id": ticket_id, "categoria": categoria, "status": "aberto"}
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        cur.close()
-        conn.close()
-
-
-def aceitar_ticket(ticket_id: int, atendente_id: int) -> tuple[bool, str, dict | None]:
-    conn = get_db()
-    cur = conn.cursor()
-    try:
-        cur.execute(
-            "SELECT identificador, ativo FROM sac_atendentes WHERE user_id = %s FOR UPDATE",
-            (atendente_id,),
-        )
-        atd = cur.fetchone()
-        if not atd or not atd[1]:
-            conn.rollback()
-            return False, "Apenas membros ativos da equipe Ecco-Atende podem aceitar tickets.", None
-        if not atd[0]:
-            conn.rollback()
-            return False, "Abra o privado do bot e defina seu identificador antes de atender.", None
-
-        cur.execute(
-            "SELECT id FROM sac_tickets WHERE atendente_id = %s AND status = 'em_atendimento' FOR UPDATE",
-            (atendente_id,),
-        )
-        ocupado = cur.fetchone()
-        if ocupado:
-            conn.rollback()
-            return False, f"Você já está atendendo o ticket #{ocupado[0]}. Encerre ou transfira antes de pegar outro.", None
-
-        cur.execute(
-            "SELECT id, cliente_id, categoria, status, queue_chat_id, queue_msg_id FROM sac_tickets WHERE id = %s FOR UPDATE",
-            (ticket_id,),
-        )
-        tk = cur.fetchone()
-        if not tk:
-            conn.rollback()
-            return False, "Ticket não encontrado.", None
-        if tk[3] != "aberto":
-            conn.rollback()
-            return False, "Este ticket já foi assumido ou encerrado.", None
-
-        cur.execute("""
-            UPDATE sac_tickets
-            SET status = 'em_atendimento', atendente_id = %s, aceito_em = NOW()
-            WHERE id = %s
-        """, (atendente_id, ticket_id))
-        cur.execute("""
-            INSERT INTO sac_mensagens (ticket_id, autor_tipo, autor_id, autor_nome, conteudo)
-            VALUES (%s, 'sistema', %s, 'SISTEMA', %s)
-        """, (ticket_id, atendente_id, f"Atendimento assumido por {atd[0]}."))
-        conn.commit()
-        return True, "OK", {
-            "id": tk[0],
-            "cliente_id": tk[1],
-            "categoria": tk[2],
-            "atendente_id": atendente_id,
-            "identificador": atd[0],
-            "queue_chat_id": tk[4],
-            "queue_msg_id": tk[5],
-        }
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        cur.close()
-        conn.close()
-
-
-def transferir_ticket(
-    ticket_id: int, atual_id: int, destino_id: int | None
-) -> tuple[bool, str, dict | None]:
-    conn = get_db()
-    cur = conn.cursor()
-    try:
-        ids_lock = sorted({x for x in (atual_id, destino_id) if x is not None})
-        cur.execute(
-            "SELECT user_id, identificador, ativo FROM sac_atendentes WHERE user_id = ANY(%s) ORDER BY user_id FOR UPDATE",
-            (ids_lock,),
-        )
-        mapa_atd = {r[0]: {"identificador": r[1], "ativo": r[2]} for r in cur.fetchall()}
-
-        cur.execute(
-            "SELECT id, cliente_id, categoria, status, atendente_id FROM sac_tickets WHERE id = %s FOR UPDATE",
-            (ticket_id,),
-        )
-        tk = cur.fetchone()
-        if not tk or tk[3] != "em_atendimento" or tk[4] != atual_id:
-            conn.rollback()
-            return False, "Você não é mais o responsável por este ticket.", None
-
-        nome_atual = (mapa_atd.get(atual_id) or {}).get("identificador") or str(atual_id)
-
-        if destino_id is None:
-            cur.execute("""
-                UPDATE sac_tickets
-                SET status = 'aberto', atendente_id = NULL
-                WHERE id = %s
-            """, (ticket_id,))
-            cur.execute("""
-                INSERT INTO sac_mensagens (ticket_id, autor_tipo, autor_id, autor_nome, conteudo)
-                VALUES (%s, 'sistema', %s, 'SISTEMA', %s)
-            """, (ticket_id, atual_id, f"Ticket devolvido para a fila por {nome_atual}."))
-            conn.commit()
-            return True, "OK", {
-                "id": tk[0],
-                "cliente_id": tk[1],
-                "categoria": tk[2],
-                "novo_atendente_id": None,
-                "novo_identificador": None,
-            }
-
-        dest = mapa_atd.get(destino_id)
-        if not dest or not dest["ativo"] or not dest["identificador"]:
-            conn.rollback()
-            return False, "O atendente escolhido não está disponível.", None
-
-        cur.execute(
-            "SELECT id FROM sac_tickets WHERE atendente_id = %s AND status = 'em_atendimento' FOR UPDATE",
-            (destino_id,),
-        )
-        if cur.fetchone():
-            conn.rollback()
-            return False, f"{dest['identificador']} já está atendendo outro ticket no momento.", None
-
-        cur.execute(
-            "UPDATE sac_tickets SET atendente_id = %s WHERE id = %s",
-            (destino_id, ticket_id),
-        )
-        cur.execute("""
-            INSERT INTO sac_mensagens (ticket_id, autor_tipo, autor_id, autor_nome, conteudo)
-            VALUES (%s, 'sistema', %s, 'SISTEMA', %s)
-        """, (ticket_id, atual_id, f"Ticket transferido de {nome_atual} para {dest['identificador']}."))
-        conn.commit()
-        return True, "OK", {
-            "id": tk[0],
-            "cliente_id": tk[1],
-            "categoria": tk[2],
-            "novo_atendente_id": destino_id,
-            "novo_identificador": dest["identificador"],
-        }
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        cur.close()
-        conn.close()
-
-
-def registrar_mensagem_sac(
-    ticket_id: int,
-    autor_tipo: str,
-    autor_id: int | None,
-    autor_nome: str,
-    conteudo: str,
-    midia_tipo: str = "text",
-    file_id: str | None = None,
-    origem_msg_id: int | None = None,
-):
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("""
-        INSERT INTO sac_mensagens (ticket_id, autor_tipo, autor_id, autor_nome, midia_tipo, file_id, conteudo, origem_msg_id)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-    """, (ticket_id, autor_tipo, autor_id, autor_nome, midia_tipo, file_id, conteudo or "", origem_msg_id))
-    conn.commit()
-    cur.close()
-    conn.close()
-
-
-def listar_mensagens_ticket(ticket_id: int, limite: int | None = None) -> list[dict]:
-    conn = get_db()
-    cur = conn.cursor()
-    if limite:
-        cur.execute("""
-            SELECT id, autor_tipo, autor_id, autor_nome, midia_tipo, file_id, conteudo, origem_msg_id, criado_em
-            FROM (
-                SELECT id, autor_tipo, autor_id, autor_nome, midia_tipo, file_id, conteudo, origem_msg_id, criado_em
-                FROM sac_mensagens
-                WHERE ticket_id = %s
-                ORDER BY id DESC
-                LIMIT %s
-            ) sub
-            ORDER BY id ASC
-        """, (ticket_id, limite))
-    else:
-        cur.execute("""
-            SELECT id, autor_tipo, autor_id, autor_nome, midia_tipo, file_id, conteudo, origem_msg_id, criado_em
-            FROM sac_mensagens
-            WHERE ticket_id = %s
-            ORDER BY id ASC
-        """, (ticket_id,))
-    rows = cur.fetchall()
-    cur.close()
-    conn.close()
-    return [
-        {
-            "id": r[0],
-            "autor_tipo": r[1],
-            "autor_id": r[2],
-            "autor_nome": r[3],
-            "midia_tipo": r[4],
-            "file_id": r[5],
-            "conteudo": r[6],
-            "origem_msg_id": r[7],
-            "criado_em": r[8],
-        }
-        for r in rows
-    ]
-
-
-def encerrar_ticket_no_banco(
-    ticket_id: int, encerrado_por: int, papel_encerramento: str
-) -> tuple[bool, dict | None, list[dict]]:
-    """Marca o ticket como fechado no banco e retorna os metadados completos + todas as mensagens."""
-    conn = get_db()
-    cur = conn.cursor()
-    try:
-        cur.execute("""
-            SELECT t.id, t.cliente_id, t.categoria, t.status, t.atendente_id,
-                   t.criado_em, t.aceito_em, a.identificador,
-                   t.queue_chat_id, t.queue_msg_id,
-                   t.cli_ctrl_msg_id, t.atd_ctrl_msg_id
-            FROM sac_tickets t
-            LEFT JOIN sac_atendentes a ON a.user_id = t.atendente_id
-            WHERE t.id = %s
-            FOR UPDATE OF t
-        """, (ticket_id,))
-        tk = cur.fetchone()
-        if not tk or tk[3] == "fechado":
-            conn.rollback()
-            return False, None, []
-
-        cur.execute("""
-            UPDATE sac_tickets
-            SET status = 'fechado', fechado_em = NOW(), fechado_por = %s
-            WHERE id = %s
-            RETURNING fechado_em
-        """, (encerrado_por, ticket_id))
-        fechado_em = cur.fetchone()[0]
-
-        cur.execute("""
-            INSERT INTO sac_mensagens (ticket_id, autor_tipo, autor_id, autor_nome, conteudo)
-            VALUES (%s, 'sistema', %s, 'SISTEMA', %s)
-        """, (ticket_id, encerrado_por, f"Ticket encerrado por {papel_encerramento}."))
-
-        cur.execute("""
-            SELECT id, autor_tipo, autor_id, autor_nome, midia_tipo, file_id, conteudo, criado_em
-            FROM sac_mensagens
-            WHERE ticket_id = %s
-            ORDER BY id ASC
-        """, (ticket_id,))
-        rows = cur.fetchall()
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        cur.close()
-        conn.close()
-
-    apelido_cli, user_cli = obter_perfil_jogador_ecco(tk[1])
-    cat_slug = CATEGORIAS_SLUG.get(tk[2], "Atendimento")
-    slug_cli = re.sub(r"[^a-zA-Z0-9_-]", "", apelido_cli)[:22] or "jogador"
-    nome_arquivo = f"Ticket_#{tk[0]:04d}_-_{cat_slug}_-_{slug_cli}.html"
-
-    info = {
-        "id": tk[0],
-        "cliente_id": tk[1],
-        "atendente_id": tk[4],
-        "categoria": tk[2],
-        "apelido_cli": apelido_cli,
-        "user_cli": user_cli,
-        "atendente_nome": tk[7] or "Nenhum",
-        "criado_em": tk[5],
-        "aceito_em": tk[6],
-        "fechado_em": fechado_em,
-        "papel_encerramento": papel_encerramento,
-        "queue_chat_id": tk[8],
-        "queue_msg_id": tk[9],
-        "cli_ctrl_msg_id": tk[10],
-        "atd_ctrl_msg_id": tk[11],
-        "nome_arquivo": nome_arquivo,
-    }
-    mensagens = [
-        {
-            "id": r[0],
-            "autor_tipo": r[1],
-            "autor_id": r[2],
-            "autor_nome": r[3],
-            "midia_tipo": r[4],
-            "file_id": r[5],
-            "conteudo": r[6],
-            "criado_em": r[7],
-        }
-        for r in rows
-    ]
-    return True, info, mensagens
-
-
-def montar_html_arquivo_ticket(
-    info: dict,
-    mensagens: list[dict],
-    midias_embutidas: dict[int, dict],
-) -> io.BytesIO:
-    """Gera um arquivo HTML autocontido com toda a conversa e imagens/mídias embutidas em Base64."""
-    e = html_lib.escape
-    ticket_id = info["id"]
-    cat_nome = CATEGORIAS_ATENDE.get(info["categoria"], info["categoria"])
-    criado_fmt = info["criado_em"].astimezone(TZ_ATENDE).strftime("%d/%m/%Y %H:%M:%S")
-    aceito_fmt = info["aceito_em"].astimezone(TZ_ATENDE).strftime("%d/%m/%Y %H:%M:%S") if info["aceito_em"] else "Não assumido"
-    fechado_fmt = info["fechado_em"].astimezone(TZ_ATENDE).strftime("%d/%m/%Y %H:%M:%S")
-
-    total_msgs = sum(1 for m in mensagens if m["autor_tipo"] != "sistema")
-    total_midias = sum(1 for m in mensagens if m["autor_tipo"] != "sistema" and m["midia_tipo"] != "text")
-
-    blocos_chat = []
-    galeria_items = []
-
-    for m in mensagens:
-        ts = m["criado_em"].astimezone(TZ_ATENDE).strftime("%d/%m/%Y %H:%M:%S")
-        autor_tipo = m["autor_tipo"]
-        midia_tipo = m["midia_tipo"]
-        conteudo = m["conteudo"] or ""
-        texto_html = e(conteudo).replace("\n", "<br>") if conteudo else ""
-
-        if autor_tipo == "sistema":
-            blocos_chat.append(
-                f'<div class="sys-row"><span class="sys-pill">[{e(ts)}] {e(conteudo)}</span></div>'
-            )
-            continue
-
-        is_cliente = autor_tipo == "cliente"
-        lado_cls = "msg-cli" if is_cliente else "msg-atd"
-        tag_papel = "JOGADOR" if is_cliente else "EQUIPE"
-        nome_exibir = info["apelido_cli"] if is_cliente else m["autor_nome"]
-
-        midia_html = ""
-        if midia_tipo != "text":
-            embutida = midias_embutidas.get(m["id"])
-            if embutida and embutida.get("data_uri"):
-                data_uri = embutida["data_uri"]
-                mime = embutida.get("mime", "")
-                arq_nome = embutida.get("filename") or f"anexo_{m['id']}"
-                if mime.startswith("image/"):
-                    midia_html = (
-                        f'<div class="media-box">'
-                        f'<img src="{data_uri}" alt="{e(arq_nome)}" onclick="abrirZoom(this.src)" />'
-                        f'<div class="media-cap">🖼️ {e(midia_tipo.upper())} · clique para ampliar</div>'
-                        f'</div>'
-                    )
-                    galeria_items.append(
-                        f'<div class="gal-card">'
-                        f'<img src="{data_uri}" alt="{e(arq_nome)}" onclick="abrirZoom(this.src)" />'
-                        f'<div class="gal-meta"><b>[{tag_papel}] {e(nome_exibir)}</b><br>{e(ts)}</div>'
-                        f'</div>'
-                    )
-                elif mime.startswith("video/"):
-                    midia_html = (
-                        f'<div class="media-box">'
-                        f'<video controls src="{data_uri}"></video>'
-                        f'<div class="media-cap">🎬 {e(midia_tipo.upper())}</div>'
-                        f'</div>'
-                    )
-                elif mime.startswith("audio/"):
-                    midia_html = (
-                        f'<div class="media-box">'
-                        f'<audio controls src="{data_uri}"></audio>'
-                        f'<div class="media-cap">🎧 {e(midia_tipo.upper())}</div>'
-                        f'</div>'
-                    )
-                elif mime == "application/pdf" or arq_nome.lower().endswith(".pdf"):
-                    pdf_dom_id = f"pdf-msg-{m['id']}"
-                    midia_html = (
-                        f'<div class="pdf-box">'
-                        f'<div class="pdf-bar">'
-                        f'<span class="pdf-name">📄 {e(arq_nome)}</span>'
-                        f'<div class="pdf-actions">'
-                        f'<button type="button" class="pdf-btn" onclick="abrirPdfNovaAba(\'{pdf_dom_id}\')">🔍 Tela cheia</button>'
-                        f'<a class="pdf-btn pdf-btn-dl" download="{e(arq_nome)}" href="{data_uri}">📥 Baixar PDF</a>'
-                        f'</div>'
-                        f'</div>'
-                        f'<object id="{pdf_dom_id}" data="{data_uri}#view=FitH" type="application/pdf" class="pdf-frame">'
-                        f'<div class="pdf-fallback">'
-                        f'<p>Este navegador não exibe PDF embutido diretamente na página.</p>'
-                        f'<a class="dl-btn" download="{e(arq_nome)}" href="{data_uri}">📥 Baixar {e(arq_nome)}</a>'
-                        f'</div>'
-                        f'</object>'
-                        f'</div>'
-                    )
-                else:
-                    midia_html = (
-                        f'<div class="media-box">'
-                        f'<a class="dl-btn" download="{e(arq_nome)}" href="{data_uri}">📎 Baixar {e(arq_nome)}</a>'
-                        f'</div>'
-                    )
-            else:
-                motivo_falha = (embutida or {}).get("erro") or "Arquivo não pôde ser baixado do Telegram"
-                midia_html = (
-                    f'<div class="media-fallback">📎 [{e(midia_tipo.upper())}] {e(motivo_falha)} '
-                    f'· FileID: <code>{e(m.get("file_id") or "-")}</code></div>'
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS sac_config (
+                        chave TEXT PRIMARY KEY,
+                        valor TEXT NOT NULL
+                    );
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS sac_tickets (
+                        id SERIAL PRIMARY KEY,
+                        protocolo TEXT UNIQUE NOT NULL,
+                        cliente_id BIGINT NOT NULL,
+                        cliente_nome TEXT,
+                        cliente_username TEXT,
+                        atendente_id BIGINT,
+                        atendente_codigo TEXT,
+                        status TEXT NOT NULL DEFAULT 'aberto',
+                        assunto TEXT,
+                        criado_em TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        assumido_em TIMESTAMPTZ,
+                        encerrado_em TIMESTAMPTZ,
+                        encerrado_por TEXT
+                    );
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS sac_mensagens (
+                        id SERIAL PRIMARY KEY,
+                        ticket_id INTEGER NOT NULL REFERENCES sac_tickets(id) ON DELETE CASCADE,
+                        remetente_tipo TEXT NOT NULL,
+                        remetente_rotulo TEXT NOT NULL,
+                        remetente_id BIGINT,
+                        origem_msg_id BIGINT,
+                        destino_msg_id BIGINT,
+                        reply_to_db_id INTEGER,
+                        reply_to_autor TEXT,
+                        reply_to_preview TEXT,
+                        tipo_conteudo TEXT NOT NULL DEFAULT 'texto',
+                        texto TEXT,
+                        arquivo_nome TEXT,
+                        mime_type TEXT,
+                        midia_base64 TEXT,
+                        reacoes JSONB NOT NULL DEFAULT '[]'::jsonb,
+                        criado_em TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
+                    """
+                )
+                # Migrações automáticas para bancos já existentes no Render
+                cur.execute("ALTER TABLE sac_mensagens ADD COLUMN IF NOT EXISTS destino_msg_id BIGINT;")
+                cur.execute("ALTER TABLE sac_mensagens ADD COLUMN IF NOT EXISTS reply_to_db_id INTEGER;")
+                cur.execute("ALTER TABLE sac_mensagens ADD COLUMN IF NOT EXISTS reply_to_autor TEXT;")
+                cur.execute("ALTER TABLE sac_mensagens ADD COLUMN IF NOT EXISTS reply_to_preview TEXT;")
+                cur.execute("ALTER TABLE sac_mensagens ADD COLUMN IF NOT EXISTS reacoes JSONB NOT NULL DEFAULT '[]'::jsonb;")
+
+                cur.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_sac_tickets_cliente_status
+                        ON sac_tickets (cliente_id, status);
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_sac_tickets_atendente_status
+                        ON sac_tickets (atendente_id, status);
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_sac_mensagens_tg_ids
+                        ON sac_mensagens (ticket_id, origem_msg_id, destino_msg_id);
+                    """
                 )
 
-        eh_pdf = bool(midia_html and 'class="pdf-box"' in midia_html)
-        bubble_cls = "bubble bubble-pdf" if eh_pdf else "bubble"
-        corpo_msg = f'<div class="msg-text">{texto_html}</div>' if texto_html else ""
-        blocos_chat.append(f"""
-        <div class="msg-row {lado_cls}">
-            <div class="{bubble_cls}">
-                <div class="msg-head">
-                    <span class="badge">{tag_papel}</span>
-                    <span class="author">{e(nome_exibir)}</span>
-                    <span class="uid">(ID {e(str(m['autor_id'] or '-'))})</span>
-                    <span class="time">{e(ts)}</span>
-                </div>
-                {midia_html}
-                {corpo_msg}
-            </div>
-        </div>
-        """)
+    # ---------------- Configurações ---------------- #
 
-    galeria_secao = ""
-    if galeria_items:
-        galeria_secao = f"""
-        <section class="gallery-sec">
-            <h2>🖼️ Imagens Enviadas no Atendimento ({len(galeria_items)})</h2>
-            <div class="gallery-grid">
-                {''.join(galeria_items)}
-            </div>
-        </section>
-        """
+    def get_config(self, chave: str, default: Optional[str] = None) -> Optional[str]:
+        with self.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT valor FROM sac_config WHERE chave = %s;", (chave,))
+                row = cur.fetchone()
+                return row["valor"] if row else default
 
-    html_final = f"""<!DOCTYPE html>
+    def set_config(self, chave: str, valor: str) -> None:
+        with self.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO sac_config (chave, valor)
+                    VALUES (%s, %s)
+                    ON CONFLICT (chave) DO UPDATE SET valor = EXCLUDED.valor;
+                    """,
+                    (chave, valor),
+                )
+
+    # ---------------- Tickets ---------------- #
+
+    def obter_ticket_ativo_cliente(self, cliente_id: int) -> Optional[Dict[str, Any]]:
+        with self.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT * FROM sac_tickets
+                    WHERE cliente_id = %s AND status IN ('aberto', 'em_atendimento')
+                    ORDER BY id DESC LIMIT 1;
+                    """,
+                    (cliente_id,),
+                )
+                return cur.fetchone()
+
+    def obter_ticket_ativo_atendente(self, atendente_id: int) -> Optional[Dict[str, Any]]:
+        with self.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT * FROM sac_tickets
+                    WHERE atendente_id = %s AND status = 'em_atendimento'
+                    ORDER BY assumido_em DESC NULLS LAST, id DESC LIMIT 1;
+                    """,
+                    (atendente_id,),
+                )
+                return cur.fetchone()
+
+    def obter_ticket_por_id(self, ticket_id: int) -> Optional[Dict[str, Any]]:
+        with self.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM sac_tickets WHERE id = %s;", (ticket_id,))
+                return cur.fetchone()
+
+    def obter_ticket_por_protocolo(self, protocolo: str) -> Optional[Dict[str, Any]]:
+        with self.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM sac_tickets WHERE UPPER(protocolo) = UPPER(%s);",
+                    (protocolo.strip(),),
+                )
+                return cur.fetchone()
+
+    def listar_tickets_abertos(self) -> List[Dict[str, Any]]:
+        with self.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT * FROM sac_tickets
+                    WHERE status IN ('aberto', 'em_atendimento')
+                    ORDER BY id ASC;
+                    """
+                )
+                return list(cur.fetchall())
+
+    def criar_ticket(
+        self,
+        cliente_id: int,
+        cliente_nome: str,
+        cliente_username: Optional[str],
+        assunto: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        existente = self.obter_ticket_ativo_cliente(cliente_id)
+        if existente:
+            return existente
+
+        hoje = datetime.now(BRT).strftime("%Y%m%d")
+        with self.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO sac_tickets (protocolo, cliente_id, cliente_nome, cliente_username, assunto)
+                    VALUES ('TEMP', %s, %s, %s, %s)
+                    RETURNING id;
+                    """,
+                    (cliente_id, cliente_nome, cliente_username, assunto),
+                )
+                new_id = cur.fetchone()["id"]
+                protocolo = f"ECCO-{hoje}-{new_id:04d}"
+                cur.execute(
+                    "UPDATE sac_tickets SET protocolo = %s WHERE id = %s RETURNING *;",
+                    (protocolo, new_id),
+                )
+                return cur.fetchone()
+
+    def assumir_ticket_atomico(self, ticket_id: int, atendente_id: int) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+        codigo = gerar_codigo_atendente(atendente_id)
+        with self.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE sac_tickets
+                    SET status = 'em_atendimento',
+                        atendente_id = %s,
+                        atendente_codigo = %s,
+                        assumido_em = NOW()
+                    WHERE id = %s AND status = 'aberto'
+                    RETURNING *;
+                    """,
+                    (atendente_id, codigo, ticket_id),
+                )
+                row = cur.fetchone()
+                if row:
+                    return True, row, "Ticket assumido com sucesso."
+
+                cur.execute("SELECT * FROM sac_tickets WHERE id = %s;", (ticket_id,))
+                atual = cur.fetchone()
+                if not atual:
+                    return False, None, "Ticket não encontrado."
+                if atual["status"] == "encerrado":
+                    return False, atual, "Este ticket já foi encerrado."
+                if atual["atendente_id"] == atendente_id:
+                    return True, atual, "Você já está atendendo este ticket."
+                return False, atual, f"Este ticket já está sendo atendido por {atual.get('atendente_codigo') or 'outro atendente'}."
+
+    def transferir_ticket(self, ticket_id: int, novo_atendente_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        with self.pool.connection() as conn:
+            with conn.cursor() as cur:
+                if novo_atendente_id:
+                    codigo = gerar_codigo_atendente(novo_atendente_id)
+                    cur.execute(
+                        """
+                        UPDATE sac_tickets
+                        SET status = 'em_atendimento',
+                            atendente_id = %s,
+                            atendente_codigo = %s,
+                            assumido_em = NOW()
+                        WHERE id = %s AND status IN ('aberto', 'em_atendimento')
+                        RETURNING *;
+                        """,
+                        (novo_atendente_id, codigo, ticket_id),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        UPDATE sac_tickets
+                        SET status = 'aberto',
+                            atendente_id = NULL,
+                            atendente_codigo = NULL
+                        WHERE id = %s AND status IN ('aberto', 'em_atendimento')
+                        RETURNING *;
+                        """,
+                        (ticket_id,),
+                    )
+                return cur.fetchone()
+
+    def encerrar_ticket(self, ticket_id: int, encerrado_por: str) -> Optional[Dict[str, Any]]:
+        with self.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE sac_tickets
+                    SET status = 'encerrado',
+                        encerrado_em = NOW(),
+                        encerrado_por = %s
+                    WHERE id = %s AND status IN ('aberto', 'em_atendimento')
+                    RETURNING *;
+                    """,
+                    (encerrado_por, ticket_id),
+                )
+                return cur.fetchone()
+
+    # ---------------- Mensagens & Replies ---------------- #
+
+    def buscar_mensagem_por_tg_id(self, ticket_id: int, tg_message_id: int) -> Optional[Dict[str, Any]]:
+        with self.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, remetente_tipo, remetente_rotulo, origem_msg_id, destino_msg_id,
+                           tipo_conteudo, texto, arquivo_nome
+                    FROM sac_mensagens
+                    WHERE ticket_id = %s
+                      AND (origem_msg_id = %s OR destino_msg_id = %s)
+                    ORDER BY id DESC
+                    LIMIT 1;
+                    """,
+                    (ticket_id, tg_message_id, tg_message_id),
+                )
+                return cur.fetchone()
+
+    def registrar_mensagem(
+        self,
+        ticket_id: int,
+        remetente_tipo: str,
+        remetente_rotulo: str,
+        remetente_id: Optional[int] = None,
+        origem_msg_id: Optional[int] = None,
+        destino_msg_id: Optional[int] = None,
+        reply_to_db_id: Optional[int] = None,
+        reply_to_autor: Optional[str] = None,
+        reply_to_preview: Optional[str] = None,
+        tipo_conteudo: str = "texto",
+        texto: Optional[str] = None,
+        arquivo_nome: Optional[str] = None,
+        mime_type: Optional[str] = None,
+        midia_base64: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        with self.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO sac_mensagens (
+                        ticket_id, remetente_tipo, remetente_rotulo, remetente_id,
+                        origem_msg_id, destino_msg_id,
+                        reply_to_db_id, reply_to_autor, reply_to_preview,
+                        tipo_conteudo, texto, arquivo_nome, mime_type, midia_base64
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING *;
+                    """,
+                    (
+                        ticket_id,
+                        remetente_tipo,
+                        remetente_rotulo,
+                        remetente_id,
+                        origem_msg_id,
+                        destino_msg_id,
+                        reply_to_db_id,
+                        reply_to_autor,
+                        reply_to_preview,
+                        tipo_conteudo,
+                        texto,
+                        arquivo_nome,
+                        mime_type,
+                        midia_base64,
+                    ),
+                )
+                return cur.fetchone()
+
+    def atualizar_destino_msg_id(self, msg_db_id: int, destino_msg_id: int) -> None:
+        with self.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE sac_mensagens SET destino_msg_id = %s WHERE id = %s;",
+                    (destino_msg_id, msg_db_id),
+                )
+
+    def registrar_reacao_por_tg_id(
+        self,
+        tg_message_id: int,
+        autor_rotulo: str,
+        emojis: List[str],
+    ) -> Optional[Dict[str, Any]]:
+        with self.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT * FROM sac_mensagens
+                    WHERE origem_msg_id = %s OR destino_msg_id = %s
+                    ORDER BY id DESC LIMIT 1;
+                    """,
+                    (tg_message_id, tg_message_id),
+                )
+                msg = cur.fetchone()
+                if not msg:
+                    return None
+
+                reacoes = msg.get("reacoes") or []
+                if isinstance(reacoes, str):
+                    reacoes = json.loads(reacoes)
+
+                reacoes = [r for r in reacoes if r.get("autor") != autor_rotulo]
+                for em in emojis:
+                    reacoes.append({"autor": autor_rotulo, "emoji": em})
+
+                cur.execute(
+                    "UPDATE sac_mensagens SET reacoes = %s::jsonb WHERE id = %s RETURNING *;",
+                    (json.dumps(reacoes, ensure_ascii=False), msg["id"]),
+                )
+                return cur.fetchone()
+
+    def listar_mensagens_ticket(self, ticket_id: int) -> List[Dict[str, Any]]:
+        with self.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT * FROM sac_mensagens
+                    WHERE ticket_id = %s
+                    ORDER BY id ASC;
+                    """,
+                    (ticket_id,),
+                )
+                return list(cur.fetchall())
+
+    # ---------------- Exportação HTML Autocontida ---------------- #
+
+    def gerar_html_ticket(self, ticket_id: int) -> Tuple[str, str]:
+        ticket = self.obter_ticket_por_id(ticket_id)
+        if not ticket:
+            raise ValueError(f"Ticket #{ticket_id} não encontrado.")
+
+        mensagens = self.listar_mensagens_ticket(ticket_id)
+        protocolo = ticket["protocolo"]
+        cliente_nome = html.escape(ticket.get("cliente_nome") or "Cliente")
+        cliente_user = ticket.get("cliente_username")
+        cliente_sub = f"@{html.escape(cliente_user)} • ID {ticket['cliente_id']}" if cliente_user else f"ID {ticket['cliente_id']}"
+        atendente = html.escape(ticket.get("atendente_codigo") or "Não atribuído")
+        status_label = {
+            "aberto": "Aberto (Na fila)",
+            "em_atendimento": "Em atendimento",
+            "encerrado": "Encerrado",
+        }.get(ticket.get("status", ""), ticket.get("status", ""))
+
+        criado_str = formatar_data_br(ticket.get("criado_em"))
+        encerrado_str = formatar_data_br(ticket.get("encerrado_em"))
+        encerrado_por = html.escape(ticket.get("encerrado_por") or "—")
+
+        # Mapa rápido de IDs internos para fallback caso reply_to_db_id exista
+        mapa_msgs = {m["id"]: m for m in mensagens}
+
+        blocos_mensagens: List[str] = []
+        for m in mensagens:
+            msg_id = m["id"]
+            tipo_rem = m.get("remetente_tipo", "cliente")
+            rotulo = html.escape(m.get("remetente_rotulo") or "Usuário")
+            hora = formatar_hora_br(m.get("criado_em"))
+            data_completa = formatar_data_br(m.get("criado_em"))
+            tipo_cont = m.get("tipo_conteudo", "texto")
+            texto_raw = m.get("texto") or ""
+            texto_html = html.escape(texto_raw).replace("\n", "<br>")
+            arquivo_nome = html.escape(m.get("arquivo_nome") or "arquivo")
+            mime_type = m.get("mime_type") or "application/octet-stream"
+            b64 = m.get("midia_base64") or ""
+
+            # Bloco de resposta a mensagem específica (Quote / Reply)
+            reply_html = ""
+            rep_db_id = m.get("reply_to_db_id")
+            rep_autor = m.get("reply_to_autor")
+            rep_preview = m.get("reply_to_preview")
+
+            if not rep_autor and rep_db_id and rep_db_id in mapa_msgs:
+                orig = mapa_msgs[rep_db_id]
+                rep_autor = orig.get("remetente_rotulo")
+                rep_preview = gerar_preview_mensagem(
+                    orig.get("tipo_conteudo", "texto"),
+                    orig.get("texto"),
+                    orig.get("arquivo_nome"),
+                )
+
+            if rep_autor or rep_preview:
+                autor_esc = html.escape(rep_autor or "Mensagem anterior")
+                prev_esc = html.escape(rep_preview or "Mensagem")
+                if rep_db_id and rep_db_id in mapa_msgs:
+                    reply_html = f"""
+                    <a class="reply-quote" href="#msg-{rep_db_id}" onclick="destacarMensagem('msg-{rep_db_id}'); return false;" title="Ir para a mensagem respondida">
+                        <div class="reply-author">{autor_esc}</div>
+                        <div class="reply-snippet">{prev_esc}</div>
+                    </a>
+                    """
+                else:
+                    reply_html = f"""
+                    <div class="reply-quote reply-quote-static">
+                        <div class="reply-author">{autor_esc}</div>
+                        <div class="reply-snippet">{prev_esc}</div>
+                    </div>
+                    """
+
+            # Conteúdo de mídia embutida em Base64
+            midia_html = ""
+            if b64:
+                data_uri = f"data:{mime_type};base64,{b64}"
+                if tipo_cont in ("foto", "sticker"):
+                    extra_cls = "media-sticker" if tipo_cont == "sticker" else "media-photo"
+                    midia_html = f'<div class="media-box"><img class="{extra_cls}" src="{data_uri}" alt="{arquivo_nome}" loading="lazy" onclick="abrirModalImagem(this.src)" /></div>'
+                elif tipo_cont == "video" or (tipo_cont == "animacao" and "webm" in mime_type or "mp4" in mime_type):
+                    midia_html = f'<div class="media-box"><video class="media-video" controls preload="metadata" src="{data_uri}"></video></div>'
+                elif tipo_cont == "animacao":
+                    midia_html = f'<div class="media-box"><img class="media-photo" src="{data_uri}" alt="{arquivo_nome}" /></div>'
+                elif tipo_cont in ("audio", "voz"):
+                    midia_html = f'<div class="media-box"><audio class="media-audio" controls src="{data_uri}"></audio></div>'
+                elif tipo_cont == "documento":
+                    if "pdf" in mime_type.lower() or arquivo_nome.lower().endswith(".pdf"):
+                        midia_html = f"""
+                        <div class="doc-card">
+                            <div class="doc-header">
+                                <span>📄 {arquivo_nome}</span>
+                                <a class="doc-btn" href="{data_uri}" download="{arquivo_nome}">Baixar PDF</a>
+                            </div>
+                            <iframe class="pdf-frame" src="{data_uri}" title="{arquivo_nome}"></iframe>
+                        </div>
+                        """
+                    else:
+                        midia_html = f"""
+                        <div class="doc-card">
+                            <div class="doc-header">
+                                <span>📎 {arquivo_nome}</span>
+                                <a class="doc-btn" href="{data_uri}" download="{arquivo_nome}">Baixar arquivo</a>
+                            </div>
+                        </div>
+                        """
+
+            # Reações
+            reacoes_raw = m.get("reacoes") or []
+            if isinstance(reacoes_raw, str):
+                reacoes_raw = json.loads(reacoes_raw)
+            reacoes_html = ""
+            if reacoes_raw:
+                contagem: Dict[str, int] = {}
+                for r in reacoes_raw:
+                    em = r.get("emoji", "")
+                    if em:
+                        contagem[em] = contagem.get(em, 0) + 1
+                chips = "".join(
+                    f'<span class="reaction-chip">{html.escape(em)} {qtd}</span>'
+                    for em, qtd in contagem.items()
+                )
+                reacoes_html = f'<div class="reactions-row">{chips}</div>'
+
+            if tipo_rem == "sistema":
+                blocos_mensagens.append(
+                    f"""
+                    <div id="msg-{msg_id}" class="msg-row sistema" data-search="{html.escape(texto_raw.lower())}">
+                        <div class="system-pill">{texto_html} <span class="sys-time">• {hora}</span></div>
+                    </div>
+                    """
+                )
+            else:
+                lado = "atendente" if tipo_rem == "atendente" else "cliente"
+                search_blob = html.escape(f"{rotulo} {texto_raw} {rep_autor or ''} {rep_preview or ''} {arquivo_nome}".lower())
+                corpo_texto = f'<div class="msg-text">{texto_html}</div>' if texto_html else ""
+                blocos_mensagens.append(
+                    f"""
+                    <div id="msg-{msg_id}" class="msg-row {lado}" data-search="{search_blob}">
+                        <div class="bubble">
+                            <div class="sender-name">{rotulo}</div>
+                            {reply_html}
+                            {midia_html}
+                            {corpo_texto}
+                            <div class="bubble-footer">
+                                {reacoes_html}
+                                <span class="msg-time" title="{data_completa}">{hora}</span>
+                            </div>
+                        </div>
+                    </div>
+                    """
+                )
+
+        mensagens_renderizadas = "\n".join(blocos_mensagens) or '<div class="empty-state">Nenhuma mensagem registrada neste ticket.</div>'
+
+        html_final = f"""<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Ticket #{ticket_id:04d} · {e(cat_nome)} · {e(info['apelido_cli'])}</title>
+<title>Histórico {html.escape(protocolo)} • Ecco-Atende</title>
 <style>
   :root {{
-    --bg: #0d1117;
-    --card: #161b22;
-    --border: #30363d;
-    --text: #e6edf3;
-    --muted: #8b949e;
-    --cli-bg: #1c2430;
-    --cli-border: #2f4b6e;
-    --atd-bg: #172b29;
-    --atd-border: #25685f;
-    --accent: #58a6ff;
+    --bg-page: #0b1118;
+    --bg-chat: #101822;
+    --bg-card: #16212e;
+    --border-subtle: rgba(255, 255, 255, 0.09);
+    --bubble-client: #1b2736;
+    --bubble-staff: #123c3a;
+    --accent-client: #4fd1c5;
+    --accent-staff: #68d391;
+    --text-main: #f1f5f9;
+    --text-muted: #94a3b8;
   }}
+
   * {{ box-sizing: border-box; }}
+
   body {{
     margin: 0;
-    padding: 20px;
-    background: var(--bg);
-    color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-    line-height: 1.5;
+    background: radial-gradient(circle at top, #132234 0%, var(--bg-page) 65%);
+    color: var(--text-main);
+    min-height: 100vh;
+    padding: 20px 14px 48px;
   }}
-  .wrap {{ max-width: 920px; margin: 0 auto; }}
+
+  .container {{
+    max-width: 860px;
+    margin: 0 auto;
+  }}
+
   .header-card {{
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 14px;
-    padding: 20px 24px;
-    margin-bottom: 20px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    border-radius: 16px;
+    padding: 18px 20px;
+    margin-bottom: 16px;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
   }}
-  .header-card h1 {{
-    margin: 0 0 6px 0;
-    font-size: 20px;
-    color: #fff;
-  }}
-  .sub {{ color: var(--accent); font-weight: 600; font-size: 14px; margin-bottom: 14px; }}
-  .meta-grid {{
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-    gap: 10px 18px;
-    font-size: 13px;
-    border-top: 1px solid var(--border);
-    padding-top: 14px;
-  }}
-  .meta-item span {{ color: var(--muted); display: block; font-size: 11px; text-transform: uppercase; }}
-  .chat-box {{
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 14px;
-    padding: 18px;
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }}
-  .sys-row {{ text-align: center; margin: 4px 0; }}
-  .sys-pill {{
-    display: inline-block;
-    background: #21262d;
-    border: 1px solid var(--border);
-    color: var(--muted);
-    font-size: 12px;
-    padding: 4px 12px;
-    border-radius: 999px;
-  }}
-  .msg-row {{ display: flex; width: 100%; }}
-  .msg-cli {{ justify-content: flex-start; }}
-  .msg-atd {{ justify-content: flex-end; }}
-  .bubble {{
-    max-width: 82%;
-    border-radius: 12px;
-    padding: 10px 14px;
-    border: 1px solid var(--border);
-  }}
-  .bubble-pdf {{
-    width: 100%;
-    max-width: 94%;
-  }}
-  .msg-cli .bubble {{ background: var(--cli-bg); border-color: var(--cli-border); }}
-  .msg-atd .bubble {{ background: var(--atd-bg); border-color: var(--atd-border); }}
-  .msg-head {{
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-    font-size: 12px;
-    margin-bottom: 6px;
-  }}
-  .badge {{
-    font-size: 10px;
-    font-weight: 700;
-    padding: 2px 6px;
-    border-radius: 5px;
-    background: rgba(255,255,255,0.12);
-  }}
-  .author {{ font-weight: 700; color: #fff; }}
-  .uid, .time {{ color: var(--muted); font-size: 11px; }}
-  .time {{ margin-left: auto; }}
-  .msg-text {{ font-size: 14px; word-break: break-word; }}
-  .media-box {{ margin: 6px 0; }}
-  .media-box img {{
-    max-width: 100%;
-    max-height: 440px;
-    border-radius: 8px;
-    border: 1px solid rgba(255,255,255,0.15);
-    cursor: zoom-in;
-    display: block;
-  }}
-  .media-box video {{ max-width: 100%; max-height: 360px; border-radius: 8px; }}
-  .media-cap {{ font-size: 11px; color: var(--muted); margin-top: 4px; }}
-  .media-fallback {{
-    font-size: 12px;
-    color: #f0883e;
-    background: rgba(240,136,62,0.1);
-    padding: 6px 10px;
-    border-radius: 6px;
-    margin-bottom: 4px;
-  }}
-  .dl-btn {{
-    display: inline-block;
-    padding: 7px 12px;
-    background: #238636;
-    color: #fff;
-    text-decoration: none;
-    border-radius: 6px;
-    font-size: 13px;
-    font-weight: 600;
-  }}
-  .pdf-box {{
-    margin: 8px 0;
-    border: 1px solid rgba(255,255,255,0.16);
-    border-radius: 10px;
-    overflow: hidden;
-    background: #0d1117;
-  }}
-  .pdf-bar {{
+
+  .header-top {{
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    padding: 8px 12px;
-    background: #161b22;
-    border-bottom: 1px solid var(--border);
+    gap: 10px;
+    border-bottom: 1px solid var(--border-subtle);
+    padding-bottom: 12px;
+    margin-bottom: 14px;
   }}
-  .pdf-name {{
-    font-size: 13px;
+
+  .brand-title {{
+    font-size: 1.15rem;
+    font-weight: 700;
+    letter-spacing: 0.2px;
+    color: #e2e8f0;
+  }}
+
+  .badge-protocolo {{
+    background: rgba(79, 209, 197, 0.14);
+    color: #5eead4;
+    border: 1px solid rgba(94, 234, 212, 0.3);
+    padding: 4px 12px;
+    border-radius: 999px;
+    font-size: 0.85rem;
     font-weight: 600;
-    color: #fff;
-    word-break: break-all;
   }}
-  .pdf-actions {{
+
+  .meta-grid {{
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+    gap: 10px 16px;
+    font-size: 0.86rem;
+  }}
+
+  .meta-item span {{
+    display: block;
+    color: var(--text-muted);
+    font-size: 0.76rem;
+    margin-bottom: 2px;
+  }}
+
+  .search-bar {{
+    margin-top: 14px;
     display: flex;
-    gap: 6px;
-    flex-wrap: wrap;
+    gap: 8px;
   }}
-  .pdf-btn {{
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 5px 10px;
-    background: #21262d;
-    color: #e6edf3;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    font-size: 12px;
-    font-weight: 600;
+
+  .search-bar input {{
+    flex: 1;
+    background: #0d1520;
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+    padding: 9px 12px;
+    color: var(--text-main);
+    font-size: 0.88rem;
+    outline: none;
+  }}
+
+  .search-bar input:focus {{
+    border-color: #4fd1c5;
+  }}
+
+  .chat-box {{
+    background: var(--bg-chat);
+    border: 1px solid var(--border-subtle);
+    border-radius: 16px;
+    padding: 18px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.3);
+  }}
+
+  .msg-row {{
+    display: flex;
+    width: 100%;
+    transition: background-color 0.3s ease;
+    border-radius: 12px;
+    padding: 2px;
+  }}
+
+  .msg-row.cliente {{
+    justify-content: flex-start;
+  }}
+
+  .msg-row.atendente {{
+    justify-content: flex-end;
+  }}
+
+  .msg-row.sistema {{
+    justify-content: center;
+    margin: 4px 0;
+  }}
+
+  .system-pill {{
+    background: rgba(148, 163, 184, 0.14);
+    color: #cbd5e1;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    border-radius: 999px;
+    padding: 5px 14px;
+    font-size: 0.8rem;
+    text-align: center;
+  }}
+
+  .sys-time {{
+    color: var(--text-muted);
+    font-size: 0.75rem;
+  }}
+
+  .bubble {{
+    max-width: 78%;
+    min-width: 150px;
+    padding: 9px 13px 8px;
+    border-radius: 14px;
+    position: relative;
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
+  }}
+
+  .cliente .bubble {{
+    background: var(--bubble-client);
+    border-bottom-left-radius: 4px;
+  }}
+
+  .atendente .bubble {{
+    background: var(--bubble-staff);
+    border-bottom-right-radius: 4px;
+  }}
+
+  .sender-name {{
+    font-size: 0.8rem;
+    font-weight: 700;
+    margin-bottom: 5px;
+  }}
+
+  .cliente .sender-name {{
+    color: var(--accent-client);
+  }}
+
+  .atendente .sender-name {{
+    color: var(--accent-staff);
+  }}
+
+  /* Bloco de citação (Responder mensagem específica - estilo Telegram) */
+  .reply-quote {{
+    display: block;
     text-decoration: none;
+    background: rgba(255, 255, 255, 0.08);
+    border-left: 3.5px solid #4fd1c5;
+    border-radius: 7px;
+    padding: 6px 10px;
+    margin-bottom: 7px;
     cursor: pointer;
+    transition: background 0.18s ease, transform 0.12s ease;
   }}
-  .pdf-btn:hover {{ background: #30363d; }}
-  .pdf-btn-dl {{ background: #238636; border-color: #2ea043; color: #fff; }}
-  .pdf-btn-dl:hover {{ background: #2ea043; }}
+
+  .atendente .reply-quote {{
+    background: rgba(255, 255, 255, 0.10);
+    border-left-color: #68d391;
+  }}
+
+  .reply-quote:hover {{
+    background: rgba(255, 255, 255, 0.16);
+  }}
+
+  .reply-quote-static {{
+    cursor: default;
+  }}
+
+  .reply-author {{
+    font-size: 0.77rem;
+    font-weight: 700;
+    color: #5eead4;
+    margin-bottom: 2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }}
+
+  .atendente .reply-author {{
+    color: #9ae6b4;
+  }}
+
+  .reply-snippet {{
+    font-size: 0.81rem;
+    color: #e2e8f0;
+    opacity: 0.9;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    word-break: break-word;
+  }}
+
+  @keyframes pulseHighlight {{
+    0% {{ background-color: rgba(94, 234, 212, 0.28); }}
+    100% {{ background-color: transparent; }}
+  }}
+
+  .highlight-target {{
+    animation: pulseHighlight 1.8s ease-out;
+  }}
+
+  .msg-text {{
+    font-size: 0.93rem;
+    line-height: 1.44;
+    word-break: break-word;
+  }}
+
+  .bubble-footer {{
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 5px;
+  }}
+
+  .msg-time {{
+    font-size: 0.72rem;
+    color: rgba(226, 232, 240, 0.65);
+    white-space: nowrap;
+  }}
+
+  .reactions-row {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-right: auto;
+  }}
+
+  .reaction-chip {{
+    background: rgba(255, 255, 255, 0.1);
+    border-radius: 999px;
+    padding: 2px 7px;
+    font-size: 0.75rem;
+  }}
+
+  .media-box {{
+    margin: 4px 0 6px;
+  }}
+
+  .media-photo {{
+    max-width: 100%;
+    max-height: 340px;
+    border-radius: 10px;
+    cursor: zoom-in;
+    display: block;
+  }}
+
+  .media-sticker {{
+    max-width: 160px;
+    max-height: 160px;
+    display: block;
+  }}
+
+  .media-video {{
+    max-width: 100%;
+    max-height: 320px;
+    border-radius: 10px;
+  }}
+
+  .media-audio {{
+    width: 260px;
+    max-width: 100%;
+  }}
+
+  .doc-card {{
+    background: rgba(0, 0, 0, 0.24);
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+    padding: 8px 10px;
+    margin: 4px 0 6px;
+  }}
+
+  .doc-header {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 0.84rem;
+  }}
+
+  .doc-btn {{
+    background: rgba(79, 209, 197, 0.18);
+    color: #5eead4;
+    text-decoration: none;
+    padding: 4px 10px;
+    border-radius: 8px;
+    font-size: 0.78rem;
+    font-weight: 600;
+    white-space: nowrap;
+  }}
+
   .pdf-frame {{
     width: 100%;
-    height: 580px;
-    border: 0;
-    display: block;
-    background: #1e242c;
+    height: 360px;
+    border: none;
+    border-radius: 8px;
+    margin-top: 8px;
+    background: #fff;
   }}
-  .pdf-fallback {{
-    padding: 18px;
+
+  .empty-state {{
     text-align: center;
-    color: var(--muted);
-    font-size: 13px;
+    color: var(--text-muted);
+    padding: 32px 12px;
   }}
-  .gallery-sec {{
-    margin-top: 22px;
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 14px;
-    padding: 18px 20px;
-  }}
-  .gallery-sec h2 {{ margin: 0 0 14px 0; font-size: 16px; }}
-  .gallery-grid {{
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
-    gap: 12px;
-  }}
-  .gal-card {{
-    background: #0d1117;
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 8px;
-  }}
-  .gal-card img {{
-    width: 100%;
-    height: 150px;
-    object-fit: cover;
-    border-radius: 6px;
-    cursor: zoom-in;
-  }}
-  .gal-meta {{ font-size: 11px; color: var(--muted); margin-top: 6px; }}
-  #lightbox {{
+
+  .modal-img {{
     display: none;
     position: fixed;
     inset: 0;
-    background: rgba(0,0,0,0.9);
-    z-index: 9999;
+    background: rgba(0, 0, 0, 0.86);
     align-items: center;
     justify-content: center;
+    z-index: 999;
     padding: 20px;
-    cursor: zoom-out;
   }}
-  #lightbox img {{ max-width: 96vw; max-height: 94vh; border-radius: 8px; }}
+
+  .modal-img img {{
+    max-width: 95vw;
+    max-height: 92vh;
+    border-radius: 12px;
+  }}
+
+  @media (max-width: 640px) {{
+    .bubble {{ max-width: 90%; }}
+  }}
 </style>
 </head>
 <body>
-<div class="wrap">
+<div class="container">
   <div class="header-card">
-    <h1>📄 Ticket #{ticket_id:04d} · {e(cat_nome)}</h1>
-    <div class="sub">Ecco-Atende · Registro Completo de Atendimento ({total_msgs} mensagens · {total_midias} mídias)</div>
+    <div class="header-top">
+      <div class="brand-title">Ecco-Atende • Transcrição de Suporte</div>
+      <div class="badge-protocolo">{html.escape(protocolo)}</div>
+    </div>
     <div class="meta-grid">
-      <div class="meta-item"><span>Jogador</span><b>{e(info['apelido_cli'])}</b> ({e(info['user_cli'])}) · ID {info['cliente_id']}</div>
-      <div class="meta-item"><span>Atendente</span><b>{e(info['atendente_nome'])}</b> · ID {info['atendente_id'] or '-'}</div>
-      <div class="meta-item"><span>Aberto em</span>{e(criado_fmt)}</div>
-      <div class="meta-item"><span>Assumido em</span>{e(aceito_fmt)}</div>
-      <div class="meta-item"><span>Concluído em</span>{e(fechado_fmt)}</div>
-      <div class="meta-item"><span>Encerrado por</span>{e(info['papel_encerramento'])}</div>
+      <div class="meta-item"><span>Cliente</span><strong>{cliente_nome}</strong> ({cliente_sub})</div>
+      <div class="meta-item"><span>Atendente</span><strong>{atendente}</strong></div>
+      <div class="meta-item"><span>Status</span><strong>{html.escape(status_label)}</strong></div>
+      <div class="meta-item"><span>Abertura</span>{criado_str}</div>
+      <div class="meta-item"><span>Encerramento</span>{encerrado_str}</div>
+      <div class="meta-item"><span>Encerrado por</span>{encerrado_por}</div>
+    </div>
+    <div class="search-bar">
+      <input type="text" id="filtroMsg" placeholder="Filtrar mensagens, respostas ou arquivos neste ticket..." oninput="filtrarMensagens()" />
     </div>
   </div>
 
-  <div class="chat-box">
-    {''.join(blocos_chat)}
+  <div class="chat-box" id="chatBox">
+    {mensagens_renderizadas}
   </div>
-
-  {galeria_secao}
 </div>
 
-<div id="lightbox" onclick="this.style.display='none'">
-  <img id="lb-img" src="" alt="Ampliação" />
+<div class="modal-img" id="modalImg" onclick="this.style.display='none'">
+  <img id="modalImgSrc" src="" alt="Visualização ampliada" />
 </div>
+
 <script>
-function abrirZoom(src) {{
-  document.getElementById('lb-img').src = src;
-  document.getElementById('lightbox').style.display = 'flex';
-}}
-function abrirPdfNovaAba(objId) {{
-  const el = document.getElementById(objId);
-  if (!el) return;
-  const rawData = el.getAttribute('data') || '';
-  const base64Part = rawData.split(',')[1];
-  if (!base64Part) return;
-  const cleanB64 = base64Part.split('#')[0];
-  const byteChars = atob(cleanB64);
-  const byteNumbers = new Array(byteChars.length);
-  for (let i = 0; i < byteChars.length; i++) {{
-    byteNumbers[i] = byteChars.charCodeAt(i);
+  function destacarMensagem(elId) {{
+    const alvo = document.getElementById(elId);
+    if (!alvo) return;
+    alvo.scrollIntoView({{ behavior: 'smooth', block: 'center' }});
+    alvo.classList.remove('highlight-target');
+    void alvo.offsetWidth;
+    alvo.classList.add('highlight-target');
   }}
-  const blob = new Blob([new Uint8Array(byteNumbers)], {{ type: 'application/pdf' }});
-  const blobUrl = URL.createObjectURL(blob);
-  window.open(blobUrl, '_blank');
-}}
+
+  function filtrarMensagens() {{
+    const termo = (document.getElementById('filtroMsg').value || '').toLowerCase().trim();
+    const linhas = document.querySelectorAll('#chatBox .msg-row');
+    linhas.forEach((linha) => {{
+      const conteudo = linha.getAttribute('data-search') || '';
+      linha.style.display = (!termo || conteudo.includes(termo)) ? 'flex' : 'none';
+    }});
+  }}
+
+  function abrirModalImagem(src) {{
+    const modal = document.getElementById('modalImg');
+    const img = document.getElementById('modalImgSrc');
+    img.src = src;
+    modal.style.display = 'flex';
+  }}
 </script>
 </body>
 </html>
 """
-    buf = io.BytesIO(html_final.encode("utf-8"))
-    buf.name = info["nome_arquivo"]
-    buf.seek(0)
-    return buf
+        nome_arquivo = f"{protocolo}.html"
+        return nome_arquivo, html_final
