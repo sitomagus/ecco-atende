@@ -726,7 +726,7 @@ def encerrar_ticket_e_gerar_txt(
         """, (ticket_id, encerrado_por, f"Ticket encerrado por {papel_encerramento}."))
 
         cur.execute("""
-            SELECT autor_tipo, autor_id, autor_nome, midia_tipo, conteudo, criado_em
+            SELECT autor_tipo, autor_id, autor_nome, midia_tipo, file_id, conteudo, criado_em
             FROM sac_mensagens
             WHERE ticket_id = %s
             ORDER BY id ASC
@@ -760,15 +760,29 @@ def encerrar_ticket_e_gerar_txt(
         "",
     ]
 
-    for autor_tipo, autor_id, autor_nome, midia_tipo, conteudo, criado_em in msgs:
+    anexos_registrados = []
+    for autor_tipo, autor_id, autor_nome, midia_tipo, file_id, conteudo, criado_em in msgs:
         ts = criado_em.astimezone(TZ_ATENDE).strftime("%d/%m %H:%M:%S")
         if autor_tipo == "sistema":
             linhas.append(f"[{ts}] [SISTEMA] {conteudo}")
         else:
             tag = "JOGADOR" if autor_tipo == "cliente" else "EQUIPE"
             anexo = f" [{midia_tipo.upper()}]" if midia_tipo != "text" else ""
+            if midia_tipo != "text" and file_id:
+                anexos_registrados.append((ts, tag, autor_nome, autor_id, midia_tipo, file_id, conteudo or ""))
             texto_msg = conteudo if conteudo else "(sem legenda)"
             linhas.append(f"[{ts}] [{tag}] {autor_nome} (ID {autor_id}){anexo}: {texto_msg}")
+
+    if anexos_registrados:
+        linhas.extend([
+            "",
+            "----------------------------------------------------",
+            "MÍDIAS / ANEXOS ENVIADOS NO ATENDIMENTO:",
+            "----------------------------------------------------",
+        ])
+        for idx_m, (ts_m, tag_m, nome_m, id_m, tipo_m, fid_m, leg_m) in enumerate(anexos_registrados, 1):
+            leg_txt = f" | Legenda: {leg_m}" if leg_m else ""
+            linhas.append(f"{idx_m}. [{ts_m}] [{tag_m}] {nome_m} (ID {id_m}) — Tipo: {tipo_m.upper()}{leg_txt} | FileID: {fid_m}")
 
     conteudo_txt = "\n".join(linhas) + "\n"
     buf = io.BytesIO(conteudo_txt.encode("utf-8"))

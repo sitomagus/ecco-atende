@@ -3,7 +3,7 @@ import html
 import os
 import re
 from aiohttp import web
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, ReactionTypeEmoji, Update
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -93,13 +93,6 @@ def _get_log_chat_id() -> int:
     return DEFAULT_LOG_CHAT_ID if DEFAULT_LOG_CHAT_ID else _get_queue_chat_id()
 
 
-def _deve_espelhar_no_grupo(categoria: str, midia_tipo: str) -> bool:
-    """Comprovantes de pagamento mostram tudo no grupo; nos demais assuntos, fotos/arquivos vão para o grupo."""
-    if categoria == "pagamentos":
-        return True
-    return midia_tipo != "text"
-
-
 async def _enviar_grupo_seguro(
     bot,
     chat_id: int,
@@ -144,11 +137,6 @@ async def _notificar_equipe_fila(
     motivo: str = "novo",
 ):
     cat_label = CATEGORIAS_ATENDE.get(categoria, categoria)
-    aviso_pag = (
-        "\n💳 <i>Comprovante de pagamento: mensagens e anexos aparecem no grupo.</i>"
-        if categoria == "pagamentos"
-        else ""
-    )
     titulo = (
         f"🎫 <b>Novo ticket · Ecco-Atende #{ticket_id}</b>"
         if motivo == "novo"
@@ -157,15 +145,13 @@ async def _notificar_equipe_fila(
     texto_gp = (
         f"{titulo}\n\n"
         f"📂 <b>Assunto:</b> {_esc(cat_label)}\n"
-        f"🫧 <b>Jogador:</b> {_esc(apelido_cli)} ({_esc(user_cli)}) · <code>{cliente_id}</code>"
-        f"{aviso_pag}\n"
+        f"🫧 <b>Jogador:</b> {_esc(apelido_cli)} ({_esc(user_cli)}) · <code>{cliente_id}</code>\n"
         "⏳ Aguardando atendente livre (1 por vez):"
     )
 
     queue_id = await asyncio.to_thread(_get_queue_chat_id)
     ok_gp = await _enviar_grupo_seguro(bot, queue_id, texto_gp, reply_markup=_teclado_fila(ticket_id))
 
-    # Se falhar no grupo (ex.: ID antigo/bot fora do grupo), avisa os atendentes livres no PV
     if not ok_gp:
         equipe = await asyncio.to_thread(listar_atendentes_status)
         for membro in equipe:
@@ -323,7 +309,6 @@ async def _montar_painel_fila_pv(filtro: str = "todas", ocupado_com: int | None 
                 f"• <b>#{t['id']}</b> · {cat_curta} · <b>{_esc(t['apelido_cli'])}</b> ({hora}) — {status_str}"
             )
 
-    # Linha 1 de filtros: Todas + primeiras categorias
     def _lbl_filtro(chave: str, base: str) -> str:
         marca = "✓ " if filtro == chave else ""
         if chave == "todas":
@@ -343,7 +328,6 @@ async def _montar_painel_fila_pv(filtro: str = "todas", ocupado_com: int | None 
         ],
     ]
 
-    # Botões diretos para inspecionar/assumir cada ticket da lista no PV
     for t in tickets[:8]:
         cat_curta = CATEGORIAS_CURTAS.get(t["categoria"], t["categoria"])
         icone = "🟡" if t["status"] == "aberto" else "🟢"
@@ -679,7 +663,6 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
             motivo="novo",
         )
 
-        queue_id = await asyncio.to_thread(_get_queue_chat_id)
         for item in rascunhos:
             await asyncio.to_thread(
                 registrar_mensagem_sac,
@@ -691,16 +674,6 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 item["midia_tipo"],
                 item["file_id"],
             )
-            if _deve_espelhar_no_grupo(cat, item["midia_tipo"]):
-                gp_header = f"🎫 <b>#{ticket_id}</b> · {_esc(cat_label)}\n🫧 <b>{_esc(apelido_cli)}</b> · {_esc(user_cli)}"
-                await _enviar_com_quote(
-                    context.bot,
-                    queue_id,
-                    gp_header,
-                    item["midia_tipo"],
-                    item["file_id"],
-                    item["conteudo"],
-                )
         return
 
     if acao == "fila":
@@ -1024,21 +997,38 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 pass
 
         log_id = await asyncio.to_thread(_get_log_chat_id)
+        midias_do_ticket = await asyncio.to_thread(listar_mensagens_ticket, ticket_id)
+        anexos_midia = [
+            m for m in midias_do_ticket
+            if m["autor_tipo"] != "sistema" and m["midia_tipo"] != "text" and m.get("file_id")
+        ]
         try:
             await context.bot.send_document(
                 chat_id=log_id,
                 document=txt_buf,
                 filename=nome_arq,
                 caption=(
-                    f"📄 <b>Histórico Ecco-Atende · Ticket #{ticket_id:04d}</b>\n"
+                    f"📄 <b>Registro Encerrado · Ticket #{ticket_id:04d}</b>\n"
                     f"📂 Assunto: {_esc(CATEGORIAS_ATENDE.get(info['categoria'], info['categoria']))}\n"
                     f"🫧 Jogador: {_esc(info['apelido_cli'])} ({_esc(info['user_cli'])})\n"
-                    f"💠 Atendente: {_esc(info['atendente_nome'])}"
+                    f"💠 Atendente: {_esc(info['atendente_nome'])} · 📎 Mídias: <b>{len(anexos_midia)}</b>"
                 ),
                 parse_mode="HTML",
             )
+            for idx_a, am in enumerate(anexos_midia, 1):
+                quem_a = info["apelido_cli"] if am["autor_tipo"] == "cliente" else am["autor_nome"]
+                leg_a = f" — {_esc(am['conteudo'])}" if am.get("conteudo") else ""
+                hdr_a = f"📎 <b>Mídia {idx_a}/{len(anexos_midia)} · Ticket #{ticket_id:04d}</b>\n{_esc(quem_a)}{leg_a}"
+                await _enviar_com_quote(
+                    context.bot,
+                    log_id,
+                    hdr_a,
+                    am["midia_tipo"],
+                    am["file_id"],
+                    "",
+                )
         except Exception as exc:
-            print(f"⚠️ Falha ao enviar TXT do ticket #{ticket_id}: {exc}", flush=True)
+            print(f"⚠️ Falha ao enviar registro/mídias do ticket #{ticket_id}: {exc}", flush=True)
         return
 
     if acao == "noop":
@@ -1053,6 +1043,18 @@ async def handler_migracao_grupo(update: Update, context: ContextTypes.DEFAULT_T
     if msg.migrate_to_chat_id:
         await asyncio.to_thread(salvar_config_sac, "queue_chat_id", str(msg.migrate_to_chat_id))
         print(f"ℹ️ Grupo migrado para supergrupo: {msg.migrate_to_chat_id}", flush=True)
+
+
+async def _reagir_seguro(bot, chat_id: int, message_id: int, emoji: str = "👀"):
+    """Adiciona reação na mensagem recebida no PV quando suportado pelo Telegram."""
+    try:
+        await bot.set_message_reaction(
+            chat_id=chat_id,
+            message_id=message_id,
+            reaction=[ReactionTypeEmoji(emoji=emoji)],
+        )
+    except Exception:
+        pass
 
 
 async def handler_mensagem_privada(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1112,12 +1114,8 @@ async def handler_mensagem_privada(update: Update, context: ContextTypes.DEFAULT
         )
         if not enviado:
             await msg.reply_text("⚠️ Não foi possível entregar ao jogador (ele pode ter bloqueado o bot).")
-
-        if tk_ativo["categoria"] == "pagamentos":
-            queue_id = await asyncio.to_thread(_get_queue_chat_id)
-            apelido_cli, _ = await asyncio.to_thread(obter_perfil_jogador_ecco, tk_ativo["cliente_id"])
-            gp_header = f"💳 <b>Ticket #{tk_ativo['id']}</b> · 💠 <b>{_esc(atd['identificador'])}</b> → {_esc(apelido_cli)}"
-            await _enviar_com_quote(context.bot, queue_id, gp_header, midia_tipo, file_id, conteudo)
+        else:
+            await _reagir_seguro(context.bot, msg.chat_id, msg.message_id, "🕊️")
         return
 
     # 2. Jogador
@@ -1146,12 +1144,7 @@ async def handler_mensagem_privada(update: Update, context: ContextTypes.DEFAULT
         file_id,
     )
 
-    if _deve_espelhar_no_grupo(tk_cli["categoria"], midia_tipo):
-        queue_id = await asyncio.to_thread(_get_queue_chat_id)
-        cat_label = CATEGORIAS_ATENDE.get(tk_cli["categoria"], tk_cli["categoria"])
-        gp_header = f"🎫 <b>#{tk_cli['id']}</b> · {_esc(cat_label)}\n🫧 <b>{_esc(apelido_cli)}</b> · {_esc(user_cli)}"
-        await _enviar_com_quote(context.bot, queue_id, gp_header, midia_tipo, file_id, conteudo)
-
+    await _reagir_seguro(context.bot, msg.chat_id, msg.message_id, "👀")
     if tk_cli["status"] == "em_atendimento" and tk_cli["atendente_id"]:
         header = f"🫧 <b>{_esc(apelido_cli)}</b> · {_esc(user_cli)}"
         await _enviar_com_quote(context.bot, tk_cli["atendente_id"], header, midia_tipo, file_id, conteudo)
@@ -1163,6 +1156,22 @@ async def handler_mensagem_privada(update: Update, context: ContextTypes.DEFAULT
                 "assim que alguém da equipe assumir, você será respondido por aqui.",
                 parse_mode="HTML",
             )
+
+
+async def _keepalive_loop(url: str):
+    """Faz ping leve a cada 10 min na própria URL pública para reduzir cold start no Render."""
+    if not url:
+        return
+    ping_url = f"{url.rstrip('/')}/ping"
+    await asyncio.sleep(300)
+    while True:
+        try:
+            async with web.ClientSession() as sess:
+                async with sess.get(ping_url, timeout=8) as resp:
+                    _ = resp.status
+        except Exception:
+            pass
+        await asyncio.sleep(600)
 
 
 async def main():
@@ -1200,6 +1209,7 @@ async def main():
     web_app = web.Application()
     web_app.router.add_post("/webhook", handle_webhook)
     web_app.router.add_get("/", handle_health)
+    web_app.router.add_get("/ping", handle_health)
 
     runner = web.AppRunner(web_app, access_log=None)
     await runner.setup()
@@ -1215,11 +1225,16 @@ async def main():
         BotCommand("identificador", "Alterar apelido anônimo (equipe)"),
     ])
     await app.bot.set_webhook(url=f"{WEBHOOK_URL}/webhook", allowed_updates=Update.ALL_TYPES)
+    keepalive_task = asyncio.create_task(_keepalive_loop(WEBHOOK_URL))
     print(f"✅ Ecco-Atende online em {WEBHOOK_URL}/webhook", flush=True)
 
     try:
         await asyncio.Event().wait()
     finally:
+        try:
+            keepalive_task.cancel()
+        except Exception:
+            pass
         await runner.shutdown()
         await app.stop()
         await runner.cleanup()
