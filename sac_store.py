@@ -154,6 +154,10 @@ def criar_schema_sac():
             ADD COLUMN IF NOT EXISTS queue_chat_id BIGINT;
         ALTER TABLE sac_tickets
             ADD COLUMN IF NOT EXISTS queue_msg_id BIGINT;
+        ALTER TABLE sac_tickets
+            ADD COLUMN IF NOT EXISTS cli_ctrl_msg_id BIGINT;
+        ALTER TABLE sac_tickets
+            ADD COLUMN IF NOT EXISTS atd_ctrl_msg_id BIGINT;
 
         CREATE UNIQUE INDEX IF NOT EXISTS idx_sac_ticket_cliente_ativo
             ON sac_tickets (cliente_id)
@@ -216,6 +220,27 @@ def salvar_msg_fila_ticket(ticket_id: int, chat_id: int, message_id: int):
         SET queue_chat_id = %s, queue_msg_id = %s
         WHERE id = %s
     """, (chat_id, message_id, ticket_id))
+    conn.commit()
+    cur.close()
+    conn.close()
+
+
+def obter_ctrl_msg_ticket(ticket_id: int, papel: str) -> int | None:
+    col = "cli_ctrl_msg_id" if papel == "cliente" else "atd_ctrl_msg_id"
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(f"SELECT {col} FROM sac_tickets WHERE id = %s", (ticket_id,))
+    row = cur.fetchone()
+    cur.close()
+    conn.close()
+    return row[0] if row else None
+
+
+def salvar_ctrl_msg_ticket(ticket_id: int, papel: str, message_id: int | None):
+    col = "cli_ctrl_msg_id" if papel == "cliente" else "atd_ctrl_msg_id"
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(f"UPDATE sac_tickets SET {col} = %s WHERE id = %s", (message_id, ticket_id))
     conn.commit()
     cur.close()
     conn.close()
@@ -804,7 +829,8 @@ def encerrar_ticket_no_banco(
         cur.execute("""
             SELECT t.id, t.cliente_id, t.categoria, t.status, t.atendente_id,
                    t.criado_em, t.aceito_em, a.identificador,
-                   t.queue_chat_id, t.queue_msg_id
+                   t.queue_chat_id, t.queue_msg_id,
+                   t.cli_ctrl_msg_id, t.atd_ctrl_msg_id
             FROM sac_tickets t
             LEFT JOIN sac_atendentes a ON a.user_id = t.atendente_id
             WHERE t.id = %s
@@ -862,6 +888,8 @@ def encerrar_ticket_no_banco(
         "papel_encerramento": papel_encerramento,
         "queue_chat_id": tk[8],
         "queue_msg_id": tk[9],
+        "cli_ctrl_msg_id": tk[10],
+        "atd_ctrl_msg_id": tk[11],
         "nome_arquivo": nome_arquivo,
     }
     mensagens = [

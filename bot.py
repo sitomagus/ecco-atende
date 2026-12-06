@@ -41,6 +41,7 @@ from sac_store import (
     montar_html_arquivo_ticket,
     obter_atendente,
     obter_config_sac,
+    obter_ctrl_msg_ticket,
     obter_destino_reacao_sac,
     obter_perfil_jogador_ecco,
     obter_ticket_atendente,
@@ -49,6 +50,7 @@ from sac_store import (
     registrar_mensagem_sac,
     remover_atendente,
     salvar_config_sac,
+    salvar_ctrl_msg_ticket,
     salvar_link_mensagem_sac,
     salvar_msg_fila_ticket,
     transferir_ticket,
@@ -447,6 +449,88 @@ def _teclado_fila(ticket_id: int) -> InlineKeyboardMarkup:
     ])
 
 
+_CTRL_BAR_LOCKS: dict[tuple[int, str], asyncio.Lock] = {}
+
+
+def _get_ctrl_lock(ticket_id: int, papel: str) -> asyncio.Lock:
+    chave = (ticket_id, papel)
+    lock = _CTRL_BAR_LOCKS.get(chave)
+    if lock is None:
+        lock = asyncio.Lock()
+        _CTRL_BAR_LOCKS[chave] = lock
+    return lock
+
+
+async def _remover_barra_controle(
+    bot,
+    ticket_id: int,
+    chat_id: int,
+    papel: str,
+    preservar_msg_id: int | None = None,
+):
+    """Apaga (ou remove os botões de) a barra de controle anterior para não deixar botões velhos espalhados."""
+    lock = _get_ctrl_lock(ticket_id, papel)
+    async with lock:
+        old_id = await asyncio.to_thread(obter_ctrl_msg_ticket, ticket_id, papel)
+        if old_id and old_id != preservar_msg_id:
+            try:
+                await bot.delete_message(chat_id=chat_id, message_id=old_id)
+            except Exception:
+                try:
+                    await bot.edit_message_reply_markup(
+                        chat_id=chat_id,
+                        message_id=old_id,
+                        reply_markup=None,
+                    )
+                except Exception:
+                    pass
+        await asyncio.to_thread(salvar_ctrl_msg_ticket, ticket_id, papel, None)
+
+
+async def _atualizar_barra_controle(
+    bot,
+    ticket_id: int,
+    chat_id: int,
+    papel: str,
+    texto: str | None = None,
+):
+    """Mantém a mensagem com o botão de encerrar/gerenciar sempre como a mais recente no fim do chat."""
+    lock = _get_ctrl_lock(ticket_id, papel)
+    async with lock:
+        old_id = await asyncio.to_thread(obter_ctrl_msg_ticket, ticket_id, papel)
+        if old_id:
+            try:
+                await bot.delete_message(chat_id=chat_id, message_id=old_id)
+            except Exception:
+                try:
+                    await bot.edit_message_reply_markup(
+                        chat_id=chat_id,
+                        message_id=old_id,
+                        reply_markup=None,
+                    )
+                except Exception:
+                    pass
+
+        if papel == "atendente":
+            corpo = texto or f"🎧 <b>Ticket #{ticket_id} ativo</b> · Ações rápidas:"
+            markup = _teclado_atendente(ticket_id)
+        else:
+            corpo = texto or f"🫧 <b>Ticket #{ticket_id} aberto</b> · Toque abaixo para encerrar:"
+            markup = _teclado_cliente(ticket_id)
+
+        try:
+            sent = await bot.send_message(
+                chat_id=chat_id,
+                text=corpo,
+                reply_markup=markup,
+                parse_mode="HTML",
+                disable_notification=True,
+            )
+            await asyncio.to_thread(salvar_ctrl_msg_ticket, ticket_id, papel, sent.message_id)
+        except Exception as exc:
+            print(f"⚠️ Falha ao atualizar barra de controle ({papel}, ticket #{ticket_id}): {exc}", flush=True)
+
+
 async def _montar_painel_fila_pv(filtro: str = "todas", ocupado_com: int | None = None) -> tuple[str, InlineKeyboardMarkup]:
     if filtro != "todas" and filtro not in CATEGORIAS_ATENDE:
         filtro = "todas"
@@ -537,9 +621,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"Você está atendendo o ticket <b>#{tk_ativo['id']}</b> ({_esc(CATEGORIAS_ATENDE.get(tk_ativo['categoria'], tk_ativo['categoria']))}).\n"
                 f"🫧 Jogador: <b>{_esc(apelido_cli)}</b> ({_esc(user_cli)})\n\n"
                 "Tudo o que você enviar aqui vai direto para o jogador.",
-                reply_markup=_teclado_atendente(tk_ativo["id"]),
                 parse_mode="HTML",
             )
+            await _atualizar_barra_controle(context.bot, tk_ativo["id"], user.id, "atendente")
             return
 
         contagem = await asyncio.to_thread(contar_fila_por_categoria)
@@ -574,10 +658,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         await msg.reply_text(
             f"🫧 Você já possui o ticket <b>#{tk_cli['id']}</b> aberto ({status_txt}).\n\n"
-            "Envie sua mensagem ou print por aqui, ou encerre o chamado abaixo:",
-            reply_markup=_teclado_cliente(tk_cli["id"]),
+            "Envie sua mensagem ou print por aqui:",
             parse_mode="HTML",
         )
+        await _atualizar_barra_controle(context.bot, tk_cli["id"], user.id, "cliente")
         return
 
     botoes = [
@@ -597,6 +681,48 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=InlineKeyboardMarkup(botoes),
         parse_mode="HTML",
     )
+
+
+async def cmd_encerrar(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Atalho /encerrar (ou /fechar) para encerrar o ticket ativo sem precisar rolar a tela."""
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not msg or msg.chat.type != "private":
+        return
+
+    tk_atd = await asyncio.to_thread(obter_ticket_atendente, user.id)
+    if tk_atd:
+        await _remover_barra_controle(context.bot, tk_atd["id"], user.id, "atendente")
+        sent = await msg.reply_text(
+            f"Tem certeza que deseja encerrar o ticket <b>#{tk_atd['id']}</b>?",
+            reply_markup=InlineKeyboardMarkup([
+                [
+                    InlineKeyboardButton("✅ Sim, encerrar", callback_data=f"sac|fechar_ok|{tk_atd['id']}"),
+                    InlineKeyboardButton("🔙 Voltar", callback_data=f"sac|cancel_close|{tk_atd['id']}"),
+                ]
+            ]),
+            parse_mode="HTML",
+        )
+        await asyncio.to_thread(salvar_ctrl_msg_ticket, tk_atd["id"], "atendente", sent.message_id)
+        return
+
+    tk_cli = await asyncio.to_thread(obter_ticket_cliente, user.id)
+    if tk_cli:
+        await _remover_barra_controle(context.bot, tk_cli["id"], user.id, "cliente")
+        sent = await msg.reply_text(
+            f"Tem certeza que deseja encerrar o ticket <b>#{tk_cli['id']}</b>?",
+            reply_markup=InlineKeyboardMarkup([
+                [
+                    InlineKeyboardButton("✅ Sim, encerrar", callback_data=f"sac|fechar_ok|{tk_cli['id']}"),
+                    InlineKeyboardButton("🔙 Voltar", callback_data=f"sac|cancel_close|{tk_cli['id']}"),
+                ]
+            ]),
+            parse_mode="HTML",
+        )
+        await asyncio.to_thread(salvar_ctrl_msg_ticket, tk_cli["id"], "cliente", sent.message_id)
+        return
+
+    await msg.reply_text("Você não possui nenhum ticket aberto no momento.")
 
 
 async def cmd_fila(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -871,7 +997,6 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"📂 Assunto: <b>{_esc(cat_label)}</b>{extra_enviado}\n\n"
             "Pode enviar suas mensagens, comprovantes ou prints aqui mesmo. "
             "Assim que alguém da equipe assumir, você será respondido neste chat.",
-            reply_markup=_teclado_cliente(ticket_id),
             parse_mode="HTML",
         )
 
@@ -897,6 +1022,8 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 item["file_id"],
                 item.get("msg_id"),
             )
+
+        await _atualizar_barra_controle(context.bot, ticket_id, uid, "cliente")
         return
 
     if acao == "fila":
@@ -989,7 +1116,6 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     f"🫧 <b>Jogador:</b> {_esc(apelido_cli)} ({_esc(user_cli)}) · <code>{tk['cliente_id']}</code>\n\n"
                     "Tudo o que você digitar aqui vai direto para o jogador com o identificador "
                     f"<b>{_esc(tk['identificador'])}</b>.",
-                    reply_markup=_teclado_atendente(ticket_id),
                     parse_mode="HTML",
                 )
             except Exception:
@@ -1034,7 +1160,6 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "Tudo o que você digitar aqui vai direto para o jogador com o identificador "
                     f"<b>{_esc(tk['identificador'])}</b>."
                 ),
-                reply_markup=_teclado_atendente(ticket_id),
                 parse_mode="HTML",
             )
 
@@ -1055,12 +1180,15 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         sent_msg.message_id,
                     )
 
+        await _atualizar_barra_controle(context.bot, ticket_id, uid, "atendente")
+
         try:
             await context.bot.send_message(
                 chat_id=tk["cliente_id"],
                 text=f"💠 <b>{_esc(tk['identificador'])}</b> assumiu o seu atendimento (<b>#{ticket_id}</b>). Pode enviar suas mensagens por aqui!",
                 parse_mode="HTML",
             )
+            await _atualizar_barra_controle(context.bot, ticket_id, tk["cliente_id"], "cliente")
         except Exception:
             pass
         return
@@ -1115,6 +1243,9 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
         apelido_cli, user_cli = await asyncio.to_thread(obter_perfil_jogador_ecco, res["cliente_id"])
         cat_label = CATEGORIAS_ATENDE.get(res["categoria"], res["categoria"])
 
+        msg_origem_id = q.message.message_id if q.message else None
+        await _remover_barra_controle(context.bot, ticket_id, uid, "atendente", preservar_msg_id=msg_origem_id)
+
         if destino_id is None:
             await q.edit_message_text(f"📥 Ticket <b>#{ticket_id}</b> devolvido para a fila. Você está livre novamente.", parse_mode="HTML")
             await _notificar_equipe_fila(
@@ -1132,6 +1263,7 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     text=f"🔄 Seu atendimento <b>#{ticket_id}</b> retornou para a fila e logo será assumido por outro membro da equipe.",
                     parse_mode="HTML",
                 )
+                await _atualizar_barra_controle(context.bot, ticket_id, res["cliente_id"], "cliente")
             except Exception:
                 pass
             return
@@ -1160,9 +1292,9 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"<blockquote>📜 <b>Últimas mensagens:</b>\n{bloco_hist}</blockquote>\n\n"
                 "Envie suas mensagens normalmente aqui no privado."
             ),
-            reply_markup=_teclado_atendente(ticket_id),
             parse_mode="HTML",
         )
+        await _atualizar_barra_controle(context.bot, ticket_id, destino_id, "atendente")
 
         try:
             await context.bot.send_message(
@@ -1170,6 +1302,7 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 text=f"🔄 Seu atendimento <b>#{ticket_id}</b> foi transferido para <b>{_esc(res['novo_identificador'])}</b>.",
                 parse_mode="HTML",
             )
+            await _atualizar_barra_controle(context.bot, ticket_id, res["cliente_id"], "cliente")
         except Exception:
             pass
         return
@@ -1236,6 +1369,11 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         await q.answer("Ticket encerrado!")
+        papel_clicou = "atendente" if atd else "cliente"
+        msg_clicada_id = q.message.message_id if q.message else None
+        await _remover_barra_controle(
+            context.bot, ticket_id, uid, papel_clicou, preservar_msg_id=msg_clicada_id
+        )
         await q.edit_message_text(
             f"✅ Ticket <b>#{ticket_id}</b> encerrado com sucesso.\n"
             "📦 Gerando e enviando o arquivo completo da conversa no grupo...",
@@ -1244,6 +1382,8 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         outro_id = info["cliente_id"] if uid != info["cliente_id"] else info["atendente_id"]
         if outro_id:
+            outro_papel = "cliente" if uid != info["cliente_id"] else "atendente"
+            await _remover_barra_controle(context.bot, ticket_id, outro_id, outro_papel)
             try:
                 await context.bot.send_message(
                     chat_id=outro_id,
@@ -1494,6 +1634,8 @@ async def handler_mensagem_privada(update: Update, context: ContextTypes.DEFAULT
                 user.id,
                 msg.message_id,
             )
+            await _atualizar_barra_controle(context.bot, tk_ativo["id"], tk_ativo["cliente_id"], "cliente")
+        await _atualizar_barra_controle(context.bot, tk_ativo["id"], user.id, "atendente")
         return
 
     # 2. Jogador
@@ -1542,6 +1684,8 @@ async def handler_mensagem_privada(update: Update, context: ContextTypes.DEFAULT
                 tk_cli["atendente_id"],
                 sent_msg.message_id,
             )
+            await _atualizar_barra_controle(context.bot, tk_cli["id"], tk_cli["atendente_id"], "atendente")
+        await _atualizar_barra_controle(context.bot, tk_cli["id"], user.id, "cliente")
     else:
         if context.user_data.get("avisado_fila_ticket") != tk_cli["id"]:
             context.user_data["avisado_fila_ticket"] = tk_cli["id"]
@@ -1550,6 +1694,7 @@ async def handler_mensagem_privada(update: Update, context: ContextTypes.DEFAULT
                 "assim que alguém da equipe assumir, você será respondido por aqui.",
                 parse_mode="HTML",
             )
+        await _atualizar_barra_controle(context.bot, tk_cli["id"], user.id, "cliente")
 
 
 async def _keepalive_loop(url: str):
@@ -1578,6 +1723,7 @@ async def main():
     )
 
     app.add_handler(CommandHandler(["start", "suporte", "ticket", "atendimento"], cmd_start))
+    app.add_handler(CommandHandler(["encerrar", "fechar"], cmd_encerrar))
     app.add_handler(CommandHandler(["fila", "tickets"], cmd_fila))
     app.add_handler(CommandHandler("setgrupo", cmd_setgrupo))
     app.add_handler(CommandHandler("setsticker", cmd_setsticker))
@@ -1618,6 +1764,7 @@ async def main():
     await app.start()
     await app.bot.set_my_commands([
         BotCommand("start", "Abrir central de atendimento"),
+        BotCommand("encerrar", "Encerrar ticket em andamento"),
         BotCommand("fila", "Ver e filtrar tickets abertos (equipe)"),
         BotCommand("identificador", "Alterar apelido anônimo (equipe)"),
         BotCommand("setsticker", "Definir sticker separatório do grupo (admin)"),
