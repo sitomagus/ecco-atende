@@ -10,6 +10,9 @@ from psycopg2.pool import PoolError, ThreadedConnectionPool
 
 TZ_ATENDE = ZoneInfo("America/Sao_Paulo")
 
+TOLERANCIA_INATIVIDADE_SEG = 300  # 5 minutos
+INTERVALO_AVISO_INATIVIDADE_SEG = 60  # 1 minuto
+
 CATEGORIAS_ATENDE = {
     "sac": "🫧 SAC / Dúvidas",
     "pagamentos": "💳 Comprovante de Pagamento",
@@ -158,6 +161,10 @@ def criar_schema_sac():
             ADD COLUMN IF NOT EXISTS cli_ctrl_msg_id BIGINT;
         ALTER TABLE sac_tickets
             ADD COLUMN IF NOT EXISTS atd_ctrl_msg_id BIGINT;
+        ALTER TABLE sac_tickets
+            ADD COLUMN IF NOT EXISTS aguardando_cliente_desde TIMESTAMPTZ;
+        ALTER TABLE sac_tickets
+            ADD COLUMN IF NOT EXISTS avisos_inatividade INTEGER NOT NULL DEFAULT 0;
 
         CREATE UNIQUE INDEX IF NOT EXISTS idx_sac_ticket_cliente_ativo
             ON sac_tickets (cliente_id)
@@ -371,7 +378,8 @@ def obter_destino_reacao_sac(chat_id: int, message_id: int) -> tuple[int, int] |
     conn = get_db()
     cur = conn.cursor()
     cur.execute("""
-        SELECT l.cli_chat_id, l.cli_msg_id, l.atd_chat_id, l.atd_msg_id
+        SELECT l.cli_chat_id, l.cli_msg_id, l.atd_chat_id, l.atd_msg_id,
+               t.id, t.cliente_id
         FROM sac_msg_links l
         JOIN sac_tickets t ON t.id = l.ticket_id
         WHERE t.status IN ('aberto', 'em_atendimento')
@@ -383,11 +391,22 @@ def obter_destino_reacao_sac(chat_id: int, message_id: int) -> tuple[int, int] |
         LIMIT 1
     """, (chat_id, message_id, chat_id, message_id))
     row = cur.fetchone()
+    if not row:
+        cur.close()
+        conn.close()
+        return None
+
+    cli_chat_id, cli_msg_id, atd_chat_id, atd_msg_id, ticket_id, cliente_id = row
+    if chat_id == cliente_id:
+        cur.execute("""
+            UPDATE sac_tickets
+            SET aguardando_cliente_desde = NULL, avisos_inatividade = 0
+            WHERE id = %s AND status = 'em_atendimento'
+        """, (ticket_id,))
+        conn.commit()
+
     cur.close()
     conn.close()
-    if not row:
-        return None
-    cli_chat_id, cli_msg_id, atd_chat_id, atd_msg_id = row
     if cli_chat_id == chat_id and cli_msg_id == message_id:
         return atd_chat_id, atd_msg_id
     return cli_chat_id, cli_msg_id
@@ -754,7 +773,11 @@ def aceitar_ticket(ticket_id: int, atendente_id: int) -> tuple[bool, str, dict |
 
         cur.execute("""
             UPDATE sac_tickets
-            SET status = 'em_atendimento', atendente_id = %s, aceito_em = NOW()
+            SET status = 'em_atendimento',
+                atendente_id = %s,
+                aceito_em = NOW(),
+                aguardando_cliente_desde = NOW(),
+                avisos_inatividade = 0
             WHERE id = %s
         """, (atendente_id, ticket_id))
         cur.execute("""
@@ -806,7 +829,10 @@ def transferir_ticket(
         if destino_id is None:
             cur.execute("""
                 UPDATE sac_tickets
-                SET status = 'aberto', atendente_id = NULL
+                SET status = 'aberto',
+                    atendente_id = NULL,
+                    aguardando_cliente_desde = NULL,
+                    avisos_inatividade = 0
                 WHERE id = %s
             """, (ticket_id,))
             cur.execute("""
@@ -835,10 +861,13 @@ def transferir_ticket(
             conn.rollback()
             return False, f"{dest['identificador']} já está atendendo outro ticket no momento.", None
 
-        cur.execute(
-            "UPDATE sac_tickets SET atendente_id = %s WHERE id = %s",
-            (destino_id, ticket_id),
-        )
+        cur.execute("""
+            UPDATE sac_tickets
+            SET atendente_id = %s,
+                aguardando_cliente_desde = NOW(),
+                avisos_inatividade = 0
+            WHERE id = %s
+        """, (destino_id, ticket_id))
         cur.execute("""
             INSERT INTO sac_mensagens (ticket_id, autor_tipo, autor_id, autor_nome, conteudo)
             VALUES (%s, 'sistema', %s, 'SISTEMA', %s)
@@ -893,6 +922,20 @@ def registrar_mensagem_sac(
         reply_autor,
         reply_trecho,
     ))
+
+    if autor_tipo == "atendente":
+        cur.execute("""
+            UPDATE sac_tickets
+            SET aguardando_cliente_desde = NOW(), avisos_inatividade = 0
+            WHERE id = %s AND status = 'em_atendimento'
+        """, (ticket_id,))
+    elif autor_tipo == "cliente":
+        cur.execute("""
+            UPDATE sac_tickets
+            SET aguardando_cliente_desde = NULL, avisos_inatividade = 0
+            WHERE id = %s AND status = 'em_atendimento'
+        """, (ticket_id,))
+
     conn.commit()
     cur.close()
     conn.close()
@@ -945,8 +988,69 @@ def listar_mensagens_ticket(ticket_id: int, limite: int | None = None) -> list[d
     ]
 
 
+def verificar_inatividade_tickets() -> dict:
+    """Verifica tickets em atendimento aguardando resposta do cliente.
+    Retorna {'avisos': [...], 'expirados': [...]}."""
+    conn = get_db()
+    cur = conn.cursor()
+    avisos_para_enviar: list[dict] = []
+    tickets_expirados: list[int] = []
+
+    try:
+        cur.execute("""
+            SELECT id, cliente_id, atendente_id, avisos_inatividade,
+                   EXTRACT(EPOCH FROM (NOW() - aguardando_cliente_desde)) AS segs_sem_resposta
+            FROM sac_tickets
+            WHERE status = 'em_atendimento'
+              AND aguardando_cliente_desde IS NOT NULL
+              AND EXTRACT(EPOCH FROM (NOW() - aguardando_cliente_desde)) >= %s
+            FOR UPDATE SKIP LOCKED
+        """, (INTERVALO_AVISO_INATIVIDADE_SEG,))
+        rows = cur.fetchall()
+
+        max_avisos = (TOLERANCIA_INATIVIDADE_SEG // INTERVALO_AVISO_INATIVIDADE_SEG) - 1  # 4 avisos (1, 2, 3, 4 min)
+
+        for ticket_id, cliente_id, atendente_id, avisos_atual, segs in rows:
+            segs_float = float(segs or 0)
+            if segs_float >= TOLERANCIA_INATIVIDADE_SEG:
+                tickets_expirados.append(ticket_id)
+                continue
+
+            alvo_aviso = min(max_avisos, int(segs_float // INTERVALO_AVISO_INATIVIDADE_SEG))
+            if alvo_aviso > (avisos_atual or 0):
+                cur.execute("""
+                    UPDATE sac_tickets
+                    SET avisos_inatividade = %s
+                    WHERE id = %s
+                """, (alvo_aviso, ticket_id))
+                mins_passados = alvo_aviso
+                mins_restantes = max(1, (TOLERANCIA_INATIVIDADE_SEG // 60) - mins_passados)
+                avisos_para_enviar.append({
+                    "ticket_id": ticket_id,
+                    "cliente_id": cliente_id,
+                    "atendente_id": atendente_id,
+                    "aviso_num": alvo_aviso,
+                    "total_avisos": max_avisos,
+                    "mins_passados": mins_passados,
+                    "mins_restantes": mins_restantes,
+                })
+
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+        conn.close()
+
+    return {"avisos": avisos_para_enviar, "expirados": tickets_expirados}
+
+
 def encerrar_ticket_no_banco(
-    ticket_id: int, encerrado_por: int, papel_encerramento: str
+    ticket_id: int,
+    encerrado_por: int | None,
+    papel_encerramento: str,
+    motivo_encerramento: str = "manual",
 ) -> tuple[bool, dict | None, list[dict]]:
     """Marca o ticket como fechado no banco e retorna os metadados completos + todas as mensagens."""
     conn = get_db()
@@ -969,16 +1073,25 @@ def encerrar_ticket_no_banco(
 
         cur.execute("""
             UPDATE sac_tickets
-            SET status = 'fechado', fechado_em = NOW(), fechado_por = %s
+            SET status = 'fechado',
+                fechado_em = NOW(),
+                fechado_por = %s,
+                aguardando_cliente_desde = NULL,
+                avisos_inatividade = 0
             WHERE id = %s
             RETURNING fechado_em
         """, (encerrado_por, ticket_id))
         fechado_em = cur.fetchone()[0]
 
+        if motivo_encerramento == "inatividade":
+            msg_sistema = "Ticket encerrado automaticamente por inatividade do cliente (5 minutos sem resposta)."
+        else:
+            msg_sistema = f"Ticket encerrado por {papel_encerramento}."
+
         cur.execute("""
             INSERT INTO sac_mensagens (ticket_id, autor_tipo, autor_id, autor_nome, conteudo)
             VALUES (%s, 'sistema', %s, 'SISTEMA', %s)
-        """, (ticket_id, encerrado_por, f"Ticket encerrado por {papel_encerramento}."))
+        """, (ticket_id, encerrado_por, msg_sistema))
 
         cur.execute("""
             SELECT id, autor_tipo, autor_id, autor_nome, midia_tipo, file_id, conteudo,
@@ -1013,6 +1126,7 @@ def encerrar_ticket_no_banco(
         "aceito_em": tk[6],
         "fechado_em": fechado_em,
         "papel_encerramento": papel_encerramento,
+        "motivo_encerramento": motivo_encerramento,
         "queue_chat_id": tk[8],
         "queue_msg_id": tk[9],
         "cli_ctrl_msg_id": tk[10],
@@ -1051,6 +1165,7 @@ def montar_html_arquivo_ticket(
     criado_fmt = info["criado_em"].astimezone(TZ_ATENDE).strftime("%d/%m/%Y %H:%M:%S")
     aceito_fmt = info["aceito_em"].astimezone(TZ_ATENDE).strftime("%d/%m/%Y %H:%M:%S") if info["aceito_em"] else "Não assumido"
     fechado_fmt = info["fechado_em"].astimezone(TZ_ATENDE).strftime("%d/%m/%Y %H:%M:%S")
+    eh_inatividade = info.get("motivo_encerramento") == "inatividade"
 
     total_msgs = sum(1 for m in mensagens if m["autor_tipo"] != "sistema")
     total_midias = sum(1 for m in mensagens if m["autor_tipo"] != "sistema" and m["midia_tipo"] != "text")
@@ -1071,8 +1186,9 @@ def montar_html_arquivo_ticket(
         texto_html = e(conteudo).replace("\n", "<br>") if conteudo else ""
 
         if autor_tipo == "sistema":
+            pill_cls = "sys-pill sys-pill-warn" if "inatividade" in conteudo.lower() else "sys-pill"
             blocos_chat.append(
-                f'<div class="sys-row"><span class="sys-pill">[{e(ts)}] {e(conteudo)}</span></div>'
+                f'<div class="sys-row"><span class="{pill_cls}">[{e(ts)}] {e(conteudo)}</span></div>'
             )
             continue
 
@@ -1200,6 +1316,12 @@ def montar_html_arquivo_ticket(
         </section>
         """
 
+    banner_inatividade = (
+        '<div class="inactivity-banner">⏰ Encerrado por inatividade (5 minutos sem resposta do cliente)</div>'
+        if eh_inatividade
+        else ""
+    )
+
     html_final = f"""<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
@@ -1241,7 +1363,18 @@ def montar_html_arquivo_ticket(
     font-size: 20px;
     color: #fff;
   }}
-  .sub {{ color: var(--accent); font-weight: 600; font-size: 14px; margin-bottom: 14px; }}
+  .sub {{ color: var(--accent); font-weight: 600; font-size: 14px; margin-bottom: 10px; }}
+  .inactivity-banner {{
+    display: inline-block;
+    background: rgba(240, 136, 62, 0.14);
+    border: 1px solid rgba(240, 136, 62, 0.45);
+    color: #f0883e;
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 5px 12px;
+    border-radius: 8px;
+    margin-bottom: 12px;
+  }}
   .meta-grid {{
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
@@ -1269,6 +1402,12 @@ def montar_html_arquivo_ticket(
     font-size: 12px;
     padding: 4px 12px;
     border-radius: 999px;
+  }}
+  .sys-pill-warn {{
+    background: rgba(240, 136, 62, 0.12);
+    border-color: rgba(240, 136, 62, 0.4);
+    color: #f0883e;
+    font-weight: 600;
   }}
   .msg-row {{ display: flex; width: 100%; border-radius: 12px; transition: box-shadow 0.25s ease; }}
   .msg-row.msg-highlight .bubble {{
@@ -1463,6 +1602,7 @@ def montar_html_arquivo_ticket(
   <div class="header-card">
     <h1>📄 Ticket #{ticket_id:04d} · {e(cat_nome)}</h1>
     <div class="sub">Ecco-Atende · Registro Completo de Atendimento ({total_msgs} mensagens · {total_midias} mídias)</div>
+    {banner_inatividade}
     <div class="meta-grid">
       <div class="meta-item"><span>Jogador</span><b>{e(info['apelido_cli'])}</b> ({e(info['user_cli'])}) · ID {info['cliente_id']}</div>
       <div class="meta-item"><span>Atendente</span><b>{e(info['atendente_nome'])}</b> · ID {info['atendente_id'] or '-'}</div>

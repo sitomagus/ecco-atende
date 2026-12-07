@@ -57,6 +57,7 @@ from sac_store import (
     salvar_msg_fila_ticket,
     transferir_ticket,
     validar_identificador,
+    verificar_inatividade_tickets,
 )
 
 TOKEN = os.environ["BOT_TOKEN"].strip().strip('"').strip("'")
@@ -606,6 +607,200 @@ async def _atualizar_barra_controle(
             await asyncio.to_thread(salvar_ctrl_msg_ticket, ticket_id, papel, sent.message_id)
         except Exception as exc:
             print(f"⚠️ Falha ao atualizar barra de controle ({papel}, ticket #{ticket_id}): {exc}", flush=True)
+
+
+async def _finalizar_e_arquivar_ticket(
+    bot,
+    info: dict,
+    mensagens: list[dict],
+    notificar_cliente: bool = True,
+    notificar_atendente: bool = True,
+    preservar_cli_msg_id: int | None = None,
+    preservar_atd_msg_id: int | None = None,
+):
+    """Executa limpeza das barras de controle, notifica as partes, gera o HTML e envia no grupo/log."""
+    ticket_id = info["id"]
+    eh_inatividade = info.get("motivo_encerramento") == "inatividade"
+
+    await _remover_barra_controle(
+        bot, ticket_id, info["cliente_id"], "cliente", preservar_msg_id=preservar_cli_msg_id
+    )
+    if info.get("atendente_id"):
+        await _remover_barra_controle(
+            bot, ticket_id, info["atendente_id"], "atendente", preservar_msg_id=preservar_atd_msg_id
+        )
+
+    if notificar_cliente:
+        texto_cli = (
+            f"⏰ <b>Atendimento encerrado por inatividade</b>\n\n"
+            f"O ticket <b>#{ticket_id}</b> foi encerrado automaticamente após <b>5 minutos</b> sem resposta. "
+            "Caso ainda precise de ajuda, envie /start para abrir um novo chamado."
+            if eh_inatividade
+            else f"✅ O ticket <b>#{ticket_id}</b> foi encerrado."
+        )
+        try:
+            await bot.send_message(
+                chat_id=info["cliente_id"],
+                text=texto_cli,
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
+    if notificar_atendente and info.get("atendente_id"):
+        texto_atd = (
+            f"⏰ <b>Ticket #{ticket_id} encerrado por inatividade</b>\n\n"
+            "O jogador ficou <b>5 minutos</b> sem responder e o atendimento foi finalizado automaticamente. "
+            "Você está livre para atender o próximo ticket!"
+            if eh_inatividade
+            else f"✅ O ticket <b>#{ticket_id}</b> foi encerrado."
+        )
+        try:
+            await bot.send_message(
+                chat_id=info["atendente_id"],
+                text=texto_atd,
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
+    cat_nome = CATEGORIAS_ATENDE.get(info["categoria"], info["categoria"])
+    criado_fmt = info["criado_em"].astimezone(TZ_ATENDE).strftime("%d/%m/%Y %H:%M")
+    fechado_fmt = info["fechado_em"].astimezone(TZ_ATENDE).strftime("%d/%m/%Y %H:%M")
+    linha_motivo_card = "\n⏰ <b>Motivo:</b> Encerrado por inatividade" if eh_inatividade else ""
+
+    # 1. Atualiza o card original no grupo
+    if info.get("queue_chat_id") and info.get("queue_msg_id"):
+        try:
+            await bot.edit_message_text(
+                chat_id=info["queue_chat_id"],
+                message_id=info["queue_msg_id"],
+                text=(
+                    f"🏁 <b>Ticket #{ticket_id} concluído</b>\n\n"
+                    f"📂 <b>Assunto:</b> {_esc(cat_nome)}\n"
+                    f"🫧 <b>Jogador:</b> {_esc(info['apelido_cli'])} ({_esc(info['user_cli'])})\n"
+                    f"💠 <b>Atendente:</b> {_esc(info['atendente_nome'])}\n"
+                    f"🕒 <b>Concluído em:</b> {fechado_fmt}"
+                    f"{linha_motivo_card}"
+                ),
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
+    # 2. Baixa todas as imagens/anexos e monta o arquivo HTML único (sem msgs de 1 min)
+    midias_embutidas = await _baixar_midias_para_arquivo(bot, mensagens)
+    arq_buf = await asyncio.to_thread(
+        montar_html_arquivo_ticket, info, mensagens, midias_embutidas
+    )
+    arq_bytes = arq_buf.getvalue()
+    nome_arq = info["nome_arquivo"]
+
+    total_msgs = sum(1 for m in mensagens if m["autor_tipo"] != "sistema")
+    total_imgs = sum(
+        1 for m in mensagens
+        if m["autor_tipo"] != "sistema" and m["midia_tipo"] != "text"
+    )
+
+    # 3. Envia: [sticker separatório] -> [Atendimento Concluído] -> [Arquivo HTML sem sticker entre eles]
+    queue_id = await asyncio.to_thread(_get_queue_chat_id)
+    linha_encerramento = (
+        "⏰ <b>Status:</b> Encerrado por inatividade (5 min sem resposta do cliente)"
+        if eh_inatividade
+        else f"✅ <b>Encerrado por:</b> {_esc(info['papel_encerramento'])}"
+    )
+    texto_concluido = (
+        f"🏁 <b>Atendimento Concluído · Ticket #{ticket_id:04d}</b>\n\n"
+        f"📂 <b>Assunto:</b> {_esc(cat_nome)}\n"
+        f"🫧 <b>Jogador:</b> {_esc(info['apelido_cli'])} ({_esc(info['user_cli'])}) · <code>{info['cliente_id']}</code>\n"
+        f"💠 <b>Atendente:</b> {_esc(info['atendente_nome'])}\n"
+        f"🕒 <b>Aberto:</b> {criado_fmt} · <b>Concluído:</b> {fechado_fmt}\n"
+        f"{linha_encerramento}"
+    )
+    msg_concluido = await _enviar_grupo_seguro(
+        bot,
+        queue_id,
+        texto_concluido,
+        com_separador=True,
+    )
+
+    efetivo_queue_id = msg_concluido.chat.id if msg_concluido else await asyncio.to_thread(_get_queue_chat_id)
+    chats_enviados: set[int] = set()
+
+    extra_legenda = " · ⏰ <b>Encerrado por inatividade</b>" if eh_inatividade else ""
+    legenda_arquivo = (
+        f"📁 <b>Arquivo do Ticket #{ticket_id:04d}</b> ({_esc(cat_nome)})\n"
+        f"💬 <b>{total_msgs}</b> mensagem(ns) · 🖼️ <b>{total_imgs}</b> mídia(s) salva(s) dentro do arquivo"
+        f"{extra_legenda}"
+    )
+    await _enviar_doc_grupo_seguro(
+        bot,
+        efetivo_queue_id,
+        arq_bytes,
+        nome_arq,
+        legenda_arquivo,
+        reply_to_message_id=msg_concluido.message_id if msg_concluido else None,
+        chats_ja_enviados=chats_enviados,
+    )
+
+    log_id = await asyncio.to_thread(_get_log_chat_id)
+    if log_id and log_id not in chats_enviados:
+        await _enviar_doc_grupo_seguro(
+            bot,
+            log_id,
+            arq_bytes,
+            nome_arq,
+            legenda_arquivo,
+            chats_ja_enviados=chats_enviados,
+        )
+
+
+async def _monitor_inatividade_loop(bot):
+    """Monitora tickets em atendimento sem resposta do cliente (avisos a cada 1 min e encerramento em 5 min)."""
+    await asyncio.sleep(5)
+    while True:
+        try:
+            resultado = await asyncio.to_thread(verificar_inatividade_tickets)
+
+            for aviso in resultado.get("avisos", []):
+                tid = aviso["ticket_id"]
+                cid = aviso["cliente_id"]
+                mins_rest = aviso["mins_restantes"]
+                unidade = "minuto" if mins_rest == 1 else "minutos"
+                try:
+                    await bot.send_message(
+                        chat_id=cid,
+                        text=(
+                            f"⏳ <b>Aviso de ausência de resposta ({aviso['aviso_num']}/{aviso['total_avisos']})</b>\n\n"
+                            f"Ainda aguardando sua resposta no ticket <b>#{tid}</b>. "
+                            f"Se não houver resposta, o atendimento será encerrado automaticamente em <b>{mins_rest} {unidade}</b>."
+                        ),
+                        parse_mode="HTML",
+                    )
+                    await _atualizar_barra_controle(bot, tid, cid, "cliente")
+                except Exception as exc:
+                    print(f"⚠️ Falha ao enviar aviso de inatividade (ticket #{tid}): {exc}", flush=True)
+
+            for ticket_id in resultado.get("expirados", []):
+                ok, info, mensagens = await asyncio.to_thread(
+                    encerrar_ticket_no_banco,
+                    ticket_id,
+                    None,
+                    "Sistema (encerrado por inatividade)",
+                    "inatividade",
+                )
+                if ok and info:
+                    await _finalizar_e_arquivar_ticket(
+                        bot,
+                        info,
+                        mensagens,
+                        notificar_cliente=True,
+                        notificar_atendente=True,
+                    )
+        except Exception as exc:
+            print(f"⚠️ Erro no monitor de inatividade Ecco-Atende: {exc}", flush=True)
+
+        await asyncio.sleep(10)
 
 
 async def _montar_painel_fila_pv(filtro: str = "todas", ocupado_com: int | None = None) -> tuple[str, InlineKeyboardMarkup]:
@@ -1458,123 +1653,35 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
         atd = await asyncio.to_thread(obter_atendente, uid)
         papel = f"Ecco-Atende ({atd['identificador']})" if atd else "Jogador"
         ok, info, mensagens = await asyncio.to_thread(
-            encerrar_ticket_no_banco, ticket_id, uid, papel
+            encerrar_ticket_no_banco, ticket_id, uid, papel, "manual"
         )
         if not ok:
             await q.answer("Esse ticket já estava encerrado.", show_alert=True)
             return
 
         await q.answer("Ticket encerrado!")
-        papel_clicou = "atendente" if atd else "cliente"
         msg_clicada_id = q.message.message_id if q.message else None
-        await _remover_barra_controle(
-            context.bot, ticket_id, uid, papel_clicou, preservar_msg_id=msg_clicada_id
-        )
         await q.edit_message_text(
             f"✅ Ticket <b>#{ticket_id}</b> encerrado com sucesso.\n"
             "📦 Gerando e enviando o arquivo completo da conversa no grupo...",
             parse_mode="HTML",
         )
 
-        outro_id = info["cliente_id"] if uid != info["cliente_id"] else info["atendente_id"]
-        if outro_id:
-            outro_papel = "cliente" if uid != info["cliente_id"] else "atendente"
-            await _remover_barra_controle(context.bot, ticket_id, outro_id, outro_papel)
-            try:
-                await context.bot.send_message(
-                    chat_id=outro_id,
-                    text=f"✅ O ticket <b>#{ticket_id}</b> foi encerrado.",
-                    parse_mode="HTML",
-                )
-            except Exception:
-                pass
-
-        cat_nome = CATEGORIAS_ATENDE.get(info["categoria"], info["categoria"])
-        criado_fmt = info["criado_em"].astimezone(TZ_ATENDE).strftime("%d/%m/%Y %H:%M")
-        fechado_fmt = info["fechado_em"].astimezone(TZ_ATENDE).strftime("%d/%m/%Y %H:%M")
-
-        # 1. Atualiza o card original no grupo (sem sticker, pois é edição in-place)
-        if info.get("queue_chat_id") and info.get("queue_msg_id"):
-            try:
-                await context.bot.edit_message_text(
-                    chat_id=info["queue_chat_id"],
-                    message_id=info["queue_msg_id"],
-                    text=(
-                        f"🏁 <b>Ticket #{ticket_id} concluído</b>\n\n"
-                        f"📂 <b>Assunto:</b> {_esc(cat_nome)}\n"
-                        f"🫧 <b>Jogador:</b> {_esc(info['apelido_cli'])} ({_esc(info['user_cli'])})\n"
-                        f"💠 <b>Atendente:</b> {_esc(info['atendente_nome'])}\n"
-                        f"🕒 <b>Concluído em:</b> {fechado_fmt}"
-                    ),
-                    parse_mode="HTML",
-                )
-            except Exception:
-                pass
-
-        # 2. Baixa todas as imagens/anexos e monta o arquivo HTML único
-        midias_embutidas = await _baixar_midias_para_arquivo(context.bot, mensagens)
-        arq_buf = await asyncio.to_thread(
-            montar_html_arquivo_ticket, info, mensagens, midias_embutidas
-        )
-        arq_bytes = arq_buf.getvalue()
-        nome_arq = info["nome_arquivo"]
-
-        total_msgs = sum(1 for m in mensagens if m["autor_tipo"] != "sistema")
-        total_imgs = sum(
-            1 for m in mensagens
-            if m["autor_tipo"] != "sistema" and m["midia_tipo"] != "text"
-        )
-
-        # 3. Envia: [sticker separatório] -> [Atendimento Concluído] -> [Arquivo HTML sem sticker entre eles]
-        queue_id = await asyncio.to_thread(_get_queue_chat_id)
-        texto_concluido = (
-            f"🏁 <b>Atendimento Concluído · Ticket #{ticket_id:04d}</b>\n\n"
-            f"📂 <b>Assunto:</b> {_esc(cat_nome)}\n"
-            f"🫧 <b>Jogador:</b> {_esc(info['apelido_cli'])} ({_esc(info['user_cli'])}) · <code>{info['cliente_id']}</code>\n"
-            f"💠 <b>Atendente:</b> {_esc(info['atendente_nome'])}\n"
-            f"🕒 <b>Aberto:</b> {criado_fmt} · <b>Concluído:</b> {fechado_fmt}\n"
-            f"✅ <b>Encerrado por:</b> {_esc(papel)}"
-        )
-        msg_concluido = await _enviar_grupo_seguro(
+        eh_atendente = bool(atd)
+        await _finalizar_e_arquivar_ticket(
             context.bot,
-            queue_id,
-            texto_concluido,
-            com_separador=True,
+            info,
+            mensagens,
+            notificar_cliente=eh_atendente,
+            notificar_atendente=not eh_atendente,
+            preservar_cli_msg_id=msg_clicada_id if not eh_atendente else None,
+            preservar_atd_msg_id=msg_clicada_id if eh_atendente else None,
         )
-
-        efetivo_queue_id = msg_concluido.chat.id if msg_concluido else await asyncio.to_thread(_get_queue_chat_id)
-        chats_enviados: set[int] = set()
-
-        legenda_arquivo = (
-            f"📁 <b>Arquivo do Ticket #{ticket_id:04d}</b> ({_esc(cat_nome)})\n"
-            f"💬 <b>{total_msgs}</b> mensagem(ns) · 🖼️ <b>{total_imgs}</b> mídia(s) salva(s) dentro do arquivo"
-        )
-        await _enviar_doc_grupo_seguro(
-            context.bot,
-            efetivo_queue_id,
-            arq_bytes,
-            nome_arq,
-            legenda_arquivo,
-            reply_to_message_id=msg_concluido.message_id if msg_concluido else None,
-            chats_ja_enviados=chats_enviados,
-        )
-
-        # Só envia para log_id se for um grupo/canal realmente diferente do principal
-        log_id = await asyncio.to_thread(_get_log_chat_id)
-        if log_id and log_id not in chats_enviados:
-            await _enviar_doc_grupo_seguro(
-                context.bot,
-                log_id,
-                arq_bytes,
-                nome_arq,
-                legenda_arquivo,
-                chats_ja_enviados=chats_enviados,
-            )
 
         try:
             await q.edit_message_text(
                 f"✅ Ticket <b>#{ticket_id}</b> encerrado com sucesso!\n"
-                f"📁 Arquivo <code>{_esc(nome_arq)}</code> enviado no grupo.",
+                f"📁 Arquivo <code>{_esc(info['nome_arquivo'])}</code> enviado no grupo.",
                 parse_mode="HTML",
             )
         except Exception:
@@ -1914,15 +2021,17 @@ async def main():
     ])
     await app.bot.set_webhook(url=f"{WEBHOOK_URL}/webhook", allowed_updates=Update.ALL_TYPES)
     keepalive_task = asyncio.create_task(_keepalive_loop(WEBHOOK_URL))
+    inatividade_task = asyncio.create_task(_monitor_inatividade_loop(app.bot))
     print(f"✅ Ecco-Atende online em {WEBHOOK_URL}/webhook", flush=True)
 
     try:
         await asyncio.Event().wait()
     finally:
-        try:
-            keepalive_task.cancel()
-        except Exception:
-            pass
+        for t in (keepalive_task, inatividade_task):
+            try:
+                t.cancel()
+            except Exception:
+                pass
         await runner.shutdown()
         await app.stop()
         await runner.cleanup()
