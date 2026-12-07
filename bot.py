@@ -1267,8 +1267,13 @@ async def callback_sac(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text(
             f"🫧 <b>Ticket #{ticket_id} aberto!</b>\n"
             f"📂 Assunto: <b>{_esc(cat_label)}</b>{extra_enviado}\n\n"
+            "<blockquote>"
             "Pode enviar suas mensagens, comprovantes ou prints aqui mesmo. "
-            "Assim que alguém da equipe assumir, você será respondido neste chat.",
+            "Assim que alguém da equipe assumir, você será respondido neste chat.\n\n"
+            "⏳ <b>Atenção ao tempo de resposta:</b> como atendemos <b>1 pessoa por vez</b>, "
+            "após o início do atendimento há uma tolerância de <b>5 minutos sem resposta</b> "
+            "(com avisos a cada 1 minuto) antes do chat ser encerrado automaticamente por inatividade."
+            "</blockquote>",
             parse_mode="HTML",
         )
 
