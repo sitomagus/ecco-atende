@@ -36,6 +36,8 @@ from sac_store import (
     definir_identificador,
     encerrar_ticket_no_banco,
     formatar_trecho_reply,
+    gerar_log_consolidado_ia,
+    gerar_log_teste_ia,
     listar_atendentes_status,
     listar_mensagens_ticket,
     listar_tickets_fila,
@@ -1041,6 +1043,104 @@ async def cmd_fila(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await msg.reply_text(texto, reply_markup=markup, parse_mode="HTML")
 
 
+
+async def cmd_log(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Gera e envia um arquivo .log consolidado com todas as conversas para análise em IA (apenas SUPER_ADMINS)."""
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not msg or not _eh_superadmin(user.id):
+        return
+
+    categoria = None
+    dias = None
+
+    mapa_cat = {
+        "sac": "sac",
+        "duvida": "sac",
+        "duvidas": "sac",
+        "pag": "pagamentos",
+        "pagto": "pagamentos",
+        "pagamento": "pagamentos",
+        "pagamentos": "pagamentos",
+        "denuncia": "denuncia",
+        "denuncias": "denuncia",
+        "sugestao": "sugestao",
+        "sugestoes": "sugestao",
+    }
+
+    for arg in (context.args or []):
+        token = arg.lower().strip()
+        if token in mapa_cat:
+            categoria = mapa_cat[token]
+        elif re.fullmatch(r"\d+d?", token):
+            dias = int(token.rstrip("d"))
+
+    aviso = await msg.reply_text("📦 Gerando log consolidado de atendimentos para análise...")
+    buf, stats = await asyncio.to_thread(gerar_log_consolidado_ia, categoria, dias)
+
+    legenda = (
+        f"🧠 <b>Log Consolidado Ecco-Atende</b>\n\n"
+        f"📂 <b>Filtro:</b> {_esc(stats['cat_titulo'])}\n"
+        f"🗓️ <b>Período:</b> {_esc(stats['periodo_titulo'])}\n"
+        f"🎫 <b>Tickets encerrados:</b> {stats['total_tickets']}\n"
+        f"💬 <b>Mensagens registradas:</b> {stats['total_msgs']}\n"
+        f"⏰ <b>Por inatividade:</b> {stats['total_inatividade']}\n\n"
+        "<i>Pronto para enviar direto em uma IA e pedir análise de dúvidas frequentes, gargalos e qualidade do suporte.</i>"
+    )
+
+    destino_chat = user.id if msg.chat.type != "private" else msg.chat.id
+    try:
+        await context.bot.send_document(
+            chat_id=destino_chat,
+            document=buf,
+            filename=stats["nome_arquivo"],
+            caption=legenda,
+            parse_mode="HTML",
+        )
+        if msg.chat.type != "private":
+            await aviso.edit_text("📩 Enviei o arquivo <code>.log</code> atualizado no seu privado!", parse_mode="HTML")
+        else:
+            await aviso.delete()
+    except Exception:
+        await aviso.edit_text("⚠️ Abra o privado do bot e envie /start primeiro para receber o arquivo.")
+
+
+
+async def cmd_logteste(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Gera e envia um arquivo .log de demonstração com conversas fictícias para testar análise em IA."""
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not msg or not _eh_superadmin(user.id):
+        return
+
+    aviso = await msg.reply_text("🧪 Gerando arquivo <code>.log</code> de teste com conversas simuladas...", parse_mode="HTML")
+    buf, stats = await asyncio.to_thread(gerar_log_teste_ia)
+
+    legenda = (
+        "🧪 <b>Log de Teste · Ecco-Atende (Simulação)</b>\n\n"
+        f"🎫 <b>Tickets simulados:</b> {stats['total_tickets']}\n"
+        f"💬 <b>Mensagens registradas:</b> {stats['total_msgs']}\n"
+        f"⏰ <b>Por inatividade:</b> {stats['total_inatividade']}\n\n"
+        "<i>Este arquivo usa dados fictícios (não altera o banco real) para você testar o formato do log em uma IA.</i>"
+    )
+
+    destino_chat = user.id if msg.chat.type != "private" else msg.chat.id
+    try:
+        await context.bot.send_document(
+            chat_id=destino_chat,
+            document=buf,
+            filename=stats["nome_arquivo"],
+            caption=legenda,
+            parse_mode="HTML",
+        )
+        if msg.chat.type != "private":
+            await aviso.edit_text("📩 Enviei o <code>.log</code> de teste no seu privado!", parse_mode="HTML")
+        else:
+            await aviso.delete()
+    except Exception:
+        await aviso.edit_text("⚠️ Abra o privado do bot e envie /start primeiro para receber o arquivo.")
+
+
 async def cmd_setgrupo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Define o grupo atual (ou ID informado) como grupo oficial de notificações/fila."""
     user = update.effective_user
@@ -1980,6 +2080,8 @@ async def main():
     app.add_handler(CommandHandler(["start", "suporte", "ticket", "atendimento"], cmd_start))
     app.add_handler(CommandHandler(["encerrar", "fechar"], cmd_encerrar))
     app.add_handler(CommandHandler(["fila", "tickets"], cmd_fila))
+    app.add_handler(CommandHandler(["log", "exportarlog", "logs"], cmd_log))
+    app.add_handler(CommandHandler("logteste", cmd_logteste))
     app.add_handler(CommandHandler("setgrupo", cmd_setgrupo))
     app.add_handler(CommandHandler("setsticker", cmd_setsticker))
     app.add_handler(CommandHandler("remsticker", cmd_remsticker))
@@ -2022,6 +2124,8 @@ async def main():
         BotCommand("encerrar", "Encerrar ticket em andamento"),
         BotCommand("fila", "Ver e filtrar tickets abertos (equipe)"),
         BotCommand("identificador", "Alterar apelido anônimo (equipe)"),
+        BotCommand("log", "Exportar log de conversas para IA (admin)"),
+        BotCommand("logteste", "Gerar log fictício de teste para IA (admin)"),
         BotCommand("setsticker", "Definir sticker separatório do grupo (admin)"),
     ])
     await app.bot.set_webhook(url=f"{WEBHOOK_URL}/webhook", allowed_updates=Update.ALL_TYPES)

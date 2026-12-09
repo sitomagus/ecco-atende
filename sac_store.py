@@ -1,4 +1,5 @@
 import base64
+from datetime import datetime
 import html as html_lib
 import io
 import os
@@ -1660,3 +1661,273 @@ function abrirPdfNovaAba(objId) {{
     buf.name = info["nome_arquivo"]
     buf.seek(0)
     return buf
+
+
+def gerar_log_consolidado_ia(
+    categoria: str | None = None,
+    dias: int | None = None,
+) -> tuple[io.BytesIO, dict]:
+    """Gera um arquivo .txt/.log estruturado e limpo com todas as conversas para análise em IA."""
+    conn = get_db()
+    cur = conn.cursor()
+
+    filtros = ["t.status = 'fechado'"]
+    params: list = []
+
+    if categoria and categoria in CATEGORIAS_ATENDE:
+        filtros.append("t.categoria = %s")
+        params.append(categoria)
+
+    if dias and dias > 0:
+        filtros.append("t.fechado_em >= NOW() - (%s * INTERVAL '1 day')")
+        params.append(dias)
+
+    where_sql = " AND ".join(filtros)
+
+    cur.execute(f"""
+        SELECT t.id, t.cliente_id, t.categoria, t.atendente_id,
+               t.criado_em, t.aceito_em, t.fechado_em, a.identificador
+        FROM sac_tickets t
+        LEFT JOIN sac_atendentes a ON a.user_id = t.atendente_id
+        WHERE {where_sql}
+        ORDER BY t.id ASC
+    """, tuple(params))
+    tickets_rows = cur.fetchall()
+
+    ticket_ids = [r[0] for r in tickets_rows]
+    msgs_por_ticket: dict[int, list[tuple]] = {tid: [] for tid in ticket_ids}
+
+    if ticket_ids:
+        cur.execute("""
+            SELECT ticket_id, autor_tipo, autor_id, autor_nome, midia_tipo,
+                   conteudo, reply_autor, reply_trecho, criado_em
+            FROM sac_mensagens
+            WHERE ticket_id = ANY(%s)
+            ORDER BY ticket_id ASC, id ASC
+        """, (ticket_ids,))
+        for mrow in cur.fetchall():
+            msgs_por_ticket[mrow[0]].append(mrow[1:])
+
+    cur.close()
+    conn.close()
+
+    agora_str = datetime.now(TZ_ATENDE).strftime("%d/%m/%Y %H:%M:%S")
+    cat_titulo = CATEGORIAS_ATENDE.get(categoria, "Todas as categorias") if categoria else "Todas as categorias"
+    periodo_titulo = f"Últimos {dias} dia(s)" if dias and dias > 0 else "Todo o histórico"
+
+    total_tickets = len(tickets_rows)
+    total_msgs_humanas = 0
+    total_inatividade = 0
+    contagem_cats: dict[str, int] = {k: 0 for k in CATEGORIAS_ATENDE}
+
+    blocos_tickets: list[str] = []
+
+    for r in tickets_rows:
+        tid, cli_id, cat, atd_id, criado_em, aceito_em, fechado_em, atd_ident = r
+        contagem_cats[cat] = contagem_cats.get(cat, 0) + 1
+        apelido_cli, user_cli = obter_perfil_jogador_ecco(cli_id)
+        cat_nome = CATEGORIAS_ATENDE.get(cat, cat)
+
+        criado_fmt = criado_em.astimezone(TZ_ATENDE).strftime("%d/%m/%Y %H:%M:%S")
+        aceito_fmt = aceito_em.astimezone(TZ_ATENDE).strftime("%d/%m/%Y %H:%M:%S") if aceito_em else "Não assumido"
+        fechado_fmt = fechado_em.astimezone(TZ_ATENDE).strftime("%d/%m/%Y %H:%M:%S") if fechado_em else "-"
+        duracao_min = round((fechado_em - criado_em).total_seconds() / 60, 1) if (fechado_em and criado_em) else 0.0
+
+        msgs = msgs_por_ticket.get(tid, [])
+        encerrado_inatividade = any(
+            m[0] == "sistema" and "inatividade" in (m[4] or "").lower()
+            for m in msgs
+        )
+        if encerrado_inatividade:
+            total_inatividade += 1
+
+        linhas_conversa: list[str] = []
+        qtd_msgs_tk = 0
+
+        for m in msgs:
+            autor_tipo, autor_id, autor_nome, midia_tipo, conteudo, reply_autor, reply_trecho, m_ts = m
+            ts_fmt = m_ts.astimezone(TZ_ATENDE).strftime("%H:%M:%S")
+
+            if autor_tipo == "sistema":
+                linhas_conversa.append(f"[{ts_fmt}] [SISTEMA] {conteudo}")
+                continue
+
+            qtd_msgs_tk += 1
+            total_msgs_humanas += 1
+
+            if autor_tipo == "cliente":
+                papel = f"JOGADOR ({apelido_cli})"
+            else:
+                papel = f"ATENDENTE ({autor_nome})"
+
+            prefixo_reply = ""
+            if reply_trecho:
+                r_aut = reply_autor or "mensagem"
+                prefixo_reply = f" (em resposta a {r_aut}: \"{reply_trecho}\")"
+
+            if midia_tipo == "text":
+                corpo = (conteudo or "").strip()
+            else:
+                legenda = (conteudo or "").strip()
+                corpo = f"[ANEXO: {midia_tipo.upper()}]" + (f" {legenda}" if legenda else "")
+
+            linhas_conversa.append(f"[{ts_fmt}] {papel}{prefixo_reply}: {corpo}")
+
+        motivo_txt = "Inatividade (5 min sem resposta)" if encerrado_inatividade else "Encerramento normal"
+        bloco = (
+            "====================================================================\n"
+            f"TICKET #{tid:04d} | ASSUNTO: {cat_nome}\n"
+            f"JOGADOR: {apelido_cli} ({user_cli}) | ID: {cli_id}\n"
+            f"ATENDENTE: {atd_ident or 'Nenhum'} | ID: {atd_id or '-'}\n"
+            f"ABERTO EM: {criado_fmt} | ASSUMIDO EM: {aceito_fmt} | FECHADO EM: {fechado_fmt}\n"
+            f"DURAÇÃO TOTAL: {duracao_min} min | MENSAGENS: {qtd_msgs_tk} | DESFECHO: {motivo_txt}\n"
+            "--------------------------------------------------------------------\n"
+            + ("\n".join(linhas_conversa) if linhas_conversa else "[Sem mensagens registradas]")
+            + "\n"
+        )
+        blocos_tickets.append(bloco)
+
+    cabecalho_geral = (
+        "####################################################################\n"
+        "# ECCO-ATENDE · LOG CONSOLIDADO DE ATENDIMENTOS PARA ANÁLISE DE IA #\n"
+        "####################################################################\n"
+        f"Gerado em: {agora_str} (America/Sao_Paulo)\n"
+        f"Filtro de categoria: {cat_titulo}\n"
+        f"Período: {periodo_titulo}\n"
+        f"Total de tickets encerrados: {total_tickets}\n"
+        f"Total de mensagens trocadas: {total_msgs_humanas}\n"
+        f"Encerrados por inatividade (5 min): {total_inatividade}\n"
+        "Distribuição por assunto:\n"
+        + "\n".join(
+            f"  - {CATEGORIAS_ATENDE[k]}: {contagem_cats.get(k, 0)}"
+            for k in CATEGORIAS_ATENDE
+        )
+        + "\n\n"
+    )
+
+    if not blocos_tickets:
+        corpo_final = cabecalho_geral + "Nenhum ticket encerrado encontrado para este filtro.\n"
+    else:
+        corpo_final = cabecalho_geral + "\n".join(blocos_tickets)
+
+    slug_cat = CATEGORIAS_SLUG.get(categoria, "Todos") if categoria else "Todos"
+    slug_per = f"{dias}d" if dias and dias > 0 else "Completo"
+    stamp_arq = datetime.now(TZ_ATENDE).strftime("%Y%m%d_%H%M")
+    nome_arquivo = f"EccoAtende_Log_IA_{slug_cat}_{slug_per}_{stamp_arq}.log"
+
+    buf = io.BytesIO(corpo_final.encode("utf-8"))
+    buf.name = nome_arquivo
+    buf.seek(0)
+
+    stats = {
+        "total_tickets": total_tickets,
+        "total_msgs": total_msgs_humanas,
+        "total_inatividade": total_inatividade,
+        "nome_arquivo": nome_arquivo,
+        "cat_titulo": cat_titulo,
+        "periodo_titulo": periodo_titulo,
+    }
+    return buf, stats
+
+
+def gerar_log_teste_ia() -> tuple[io.BytesIO, dict]:
+    """Gera um arquivo .log simulado com conversas realistas do Ecco-Mix Trick sem tocar no banco."""
+    agora = datetime.now(TZ_ATENDE)
+    agora_str = agora.strftime("%d/%m/%Y %H:%M:%S")
+    data_base = agora.strftime("%d/%m/%Y")
+
+    cabecalho_geral = (
+        "####################################################################\n"
+        "# ECCO-ATENDE · LOG CONSOLIDADO DE ATENDIMENTOS PARA ANÁLISE DE IA #\n"
+        "# [MODO DEMONSTRAÇÃO / DADOS FICTÍCIOS DE TESTE]                   #\n"
+        "####################################################################\n"
+        f"Gerado em: {agora_str} (America/Sao_Paulo)\n"
+        "Filtro de categoria: Todas as categorias\n"
+        "Período: Simulação de teste (4 tickets fictícios)\n"
+        "Total de tickets encerrados: 4\n"
+        "Total de mensagens trocadas: 22\n"
+        "Encerrados por inatividade (5 min): 1\n"
+        "Distribuição por assunto:\n"
+        "  - 🫧 SAC / Dúvidas: 1\n"
+        "  - 💳 Comprovante de Pagamento: 1\n"
+        "  - 🛡️ Denúncia: 1\n"
+        "  - 💡 Sugestão: 1\n\n"
+    )
+
+    blocos_ficticios = (
+        "====================================================================\n"
+        "TICKET #0001 | ASSUNTO: 🫧 SAC / Dúvidas\n"
+        "JOGADOR: MikuLover (@mikulover_rs) | ID: 900100101\n"
+        "ATENDENTE: Luna | ID: 800200201\n"
+        f"ABERTO EM: {data_base} 14:10:05 | ASSUMIDO EM: {data_base} 14:11:12 | FECHADO EM: {data_base} 14:17:40\n"
+        "DURAÇÃO TOTAL: 6.6 min | MENSAGENS: 7 | DESFECHO: Encerramento normal\n"
+        "--------------------------------------------------------------------\n"
+        f"[14:10:05] [SISTEMA] Ticket #1 aberto por MikuLover (@mikulover_rs) (🫧 SAC / Dúvidas).\n"
+        "[14:10:18] JOGADOR (MikuLover): oi!! acabei de girar no gacha e tirei uma carta tier 5 mas n apareceu na minha colecao quando dei /colecao\n"
+        "[14:11:12] [SISTEMA] Atendimento assumido por Luna.\n"
+        "[14:11:34] ATENDENTE (Luna): Oi MikuLover! Tudo bem? Vou te ajudar a verificar isso agora mesmo.\n"
+        "[14:11:52] ATENDENTE (Luna): Você lembra qual era o nome do personagem ou a coleção da carta?\n"
+        "[14:12:25] JOGADOR (MikuLover): era a Kanade de Project Sekai! quando eu digito /colecao Project Sekai ela nao lista\n"
+        "[14:13:10] ATENDENTE (Luna) (em resposta a MikuLover: \"era a Kanade de Project Sekai! quando eu digito /colecao Project Sekai ela nao lista\"): Entendi! Para cartas de subcoleção, use /colecao Jogos • Project Sekai ou pesquise direto pelo ID da carta com /carta.\n"
+        "[14:14:02] JOGADOR (MikuLover): aaah apareceu aqui!! muito obrigado pelo atendimento rapido 💖\n"
+        "[14:14:30] ATENDENTE (Luna): Por nada! Bom jogo e boas tiragens ✨\n"
+        f"[14:17:40] [SISTEMA] Ticket encerrado por Jogador.\n\n"
+        "====================================================================\n"
+        "TICKET #0002 | ASSUNTO: 💳 Comprovante de Pagamento\n"
+        "JOGADOR: DilucMain (@diluc_pyro) | ID: 900100102\n"
+        "ATENDENTE: Aqua | ID: 800200202\n"
+        f"ABERTO EM: {data_base} 15:02:10 | ASSUMIDO EM: {data_base} 15:03:00 | FECHADO EM: {data_base} 15:08:15\n"
+        "DURAÇÃO TOTAL: 6.1 min | MENSAGENS: 6 | DESFECHO: Encerramento normal\n"
+        "--------------------------------------------------------------------\n"
+        f"[15:02:10] [SISTEMA] Ticket #2 aberto por DilucMain (@diluc_pyro) (💳 Comprovante de Pagamento).\n"
+        "[15:02:22] JOGADOR (DilucMain): [ANEXO: PHOTO] segue o comprovante do pix do pacote VIP mensal + 5 boosters\n"
+        "[15:03:00] [SISTEMA] Atendimento assumido por Aqua.\n"
+        "[15:03:20] ATENDENTE (Aqua): Olá DilucMain! Recebi seu comprovante aqui, só um minutinho enquanto valido na conta.\n"
+        "[15:05:44] ATENDENTE (Aqua): Tudo certinho! Seu VIP mensal e os 5 boosters já foram creditados na sua conta.\n"
+        "[15:06:15] JOGADOR (DilucMain): ja caiu aqui, valeu demais!!\n"
+        "[15:06:40] ATENDENTE (Aqua): Aproveite os benefícios! Qualquer coisa estamos à disposição.\n"
+        f"[15:08:15] [SISTEMA] Ticket encerrado por Ecco-Atende (Aqua).\n\n"
+        "====================================================================\n"
+        "TICKET #0003 | ASSUNTO: 🛡️ Denúncia\n"
+        "JOGADOR: NingguangGeo (@ning_jade) | ID: 900100103\n"
+        "ATENDENTE: Sol | ID: 800200203\n"
+        f"ABERTO EM: {data_base} 16:20:00 | ASSUMIDO EM: {data_base} 16:21:05 | FECHADO EM: {data_base} 16:26:05\n"
+        "DURAÇÃO TOTAL: 6.1 min | MENSAGENS: 3 | DESFECHO: Inatividade (5 min sem resposta)\n"
+        "--------------------------------------------------------------------\n"
+        f"[16:20:00] [SISTEMA] Ticket #3 aberto por NingguangGeo (@ning_jade) (🛡️ Denúncia).\n"
+        "[16:20:14] JOGADOR (NingguangGeo): quero denunciar um player que tentou me passar a perna numa troca de SS+\n"
+        "[16:21:05] [SISTEMA] Atendimento assumido por Sol.\n"
+        "[16:21:25] ATENDENTE (Sol): Olá! Sinto muito pelo ocorrido. Pode me enviar o @ ou ID do jogador e os prints da conversa?\n"
+        f"[16:26:05] [SISTEMA] Ticket encerrado automaticamente por inatividade do cliente (5 minutos sem resposta).\n\n"
+        "====================================================================\n"
+        "TICKET #0004 | ASSUNTO: 💡 Sugestão\n"
+        "JOGADOR: JellyFan (@jelly_aero) | ID: 900100104\n"
+        "ATENDENTE: Luna | ID: 800200201\n"
+        f"ABERTO EM: {data_base} 18:05:30 | ASSUMIDO EM: {data_base} 18:06:10 | FECHADO EM: {data_base} 18:10:50\n"
+        "DURAÇÃO TOTAL: 5.3 min | MENSAGENS: 6 | DESFECHO: Encerramento normal\n"
+        "--------------------------------------------------------------------\n"
+        f"[18:05:30] [SISTEMA] Ticket #4 aberto por JellyFan (@jelly_aero) (💡 Sugestão).\n"
+        "[18:05:45] JOGADOR (JellyFan): seria muito legal ter um comando pra ver quantas cartas faltam pra completar uma colecao especifica\n"
+        "[18:06:10] [SISTEMA] Atendimento assumido por Luna.\n"
+        "[18:06:35] ATENDENTE (Luna): Oi JellyFan! Adoramos a ideia, facilita bastante acompanhar o progresso de cada coleção.\n"
+        "[18:07:12] JOGADOR (JellyFan): sim!! principalmente nas colecoes maiores de jogos e musica\n"
+        "[18:07:50] ATENDENTE (Luna): Vou registrar sua sugestão para a equipe de desenvolvimento avaliar nas próximas atualizações!\n"
+        "[18:08:15] JOGADOR (JellyFan): obrigadoo 💚\n"
+        f"[18:10:50] [SISTEMA] Ticket encerrado por Ecco-Atende (Luna).\n"
+    )
+
+    corpo_final = cabecalho_geral + blocos_ficticios
+    stamp_arq = agora.strftime("%Y%m%d_%H%M")
+    nome_arquivo = f"EccoAtende_Log_TESTE_IA_{stamp_arq}.log"
+
+    buf = io.BytesIO(corpo_final.encode("utf-8"))
+    buf.name = nome_arquivo
+    buf.seek(0)
+
+    stats = {
+        "total_tickets": 4,
+        "total_msgs": 22,
+        "total_inatividade": 1,
+        "nome_arquivo": nome_arquivo,
+    }
+    return buf, stats
