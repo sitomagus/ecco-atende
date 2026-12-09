@@ -1663,6 +1663,45 @@ function abrirPdfNovaAba(objId) {{
     return buf
 
 
+
+PROMPT_ANALISE_IA_LOG = (
+    "====================================================================\n"
+    "INSTRUÇÕES DE ANÁLISE PARA IA (LEIA ANTES DE PROCESSAR OS TICKETS)\n"
+    "====================================================================\n"
+    "Atue como um Analista Sênior de Produto, Operações de Suporte e Engenharia de Software.\n"
+    "Analise profundamente o arquivo de log abaixo do sistema Ecco-Atende (suporte oficial do bot Ecco-Mix Trick no Telegram).\n\n"
+    "REGRAS ESTRITAS:\n"
+    "- Baseie-se EXCLUSIVAMENTE nos dados e conversas presentes neste arquivo.\n"
+    "- Não invente métricas ou ocorrências; se algum dado não estiver no log, sinalize como \"Não observado nesta amostra\".\n"
+    "- Cite sempre os números dos tickets (#0001, etc.) como evidência.\n\n"
+    "ESTRUTURE O RELATÓRIO EXATAMENTE NOS 6 BLOCOS ABAIXO:\n\n"
+    "1. PANORAMA OPERACIONAL E MÉTRICAS (KPIs)\n"
+    "- Volume total de tickets, mensagens e distribuição percentual por assunto (SAC/Dúvidas, Pagamentos, Denúncias, Sugestões).\n"
+    "- Tempo de espera na fila (diferença entre ABERTO EM e ASSUMIDO EM): média, menor tempo, maior tempo e tickets que demoraram demais.\n"
+    "- Duração total dos atendimentos: média geral e por categoria.\n"
+    "- Taxa de abandono/inatividade (encerrados em 5 min): quantos ocorreram, em que momento da conversa o jogador sumiu e se houve falha de abordagem antes do abandono.\n\n"
+    "2. DIAGNÓSTICO DE INFRAESTRUTURA, BUGS E UX DO BOT PRINCIPAL (ECCO-MIX TRICK)\n"
+    "- Mapeie todos os bugs técnicos, falhas de sincronização, erros de comando, problemas de entrega de itens/VIP ou falhas de fluxo relatados pelos jogadores.\n"
+    "- Identifique problemas de usabilidade (UX): comandos que os jogadores não entendem como usar, parâmetros confusos ou falta de feedback visual no bot.\n"
+    "- Classifique cada problema por SEVERIDADE (Crítica, Alta, Média, Baixa) e FREQUÊNCIA.\n\n"
+    "3. RAIO-X DOS ASSUNTOS E DÚVIDAS RECORRENTES\n"
+    "- Agrupe os tickets por tema real (além da categoria escolhida pelo usuário) e aponte se jogadores estão abrindo tickets na categoria errada.\n"
+    "- Liste as dúvidas mais frequentes que poderiam ser eliminadas com mensagens automáticas, comandos de ajuda ou FAQ.\n"
+    "- Consolide todas as sugestões de funcionalidades feitas pelos jogadores, avaliando impacto vs. esforço de implementação.\n\n"
+    "4. SEGURANÇA, MODERAÇÃO E RISCOS\n"
+    "- Analise denúncias de golpes (scams), fraudes em trocas, abusos ou comportamentos suspeitos.\n"
+    "- Aponte vulnerabilidades nas regras de troca/economia do bot evidenciadas pelos relatos.\n\n"
+    "5. AUDITORIA DE QUALIDADE DO ATENDIMENTO (EQUIPE ECCO-ATENDE)\n"
+    "- Avalie individualmente cada atendente identificado no log (clareza, cordialidade, assertividade técnica, uso de respostas citadas e resolutividade no primeiro contato).\n"
+    "- Destaque boas práticas observadas e aponte falhas de comunicação, respostas vagas ou demoras evitáveis.\n\n"
+    "6. PLANO DE AÇÃO PRIORIZADO (ROADMAP PRÁTICO)\n"
+    "- Entregue uma lista objetiva dividida em:\n"
+    "  a) Correções imediatas (Hotfixes / Bugs críticos)\n"
+    "  b) Melhorias de UX e textos no Ecco-Mix Trick (para reduzir volume de tickets)\n"
+    "  c) Melhorias no fluxo/treinamento da equipe Ecco-Atende\n"
+    "====================================================================\n\n"
+)
+
 def gerar_log_consolidado_ia(
     categoria: str | None = None,
     dias: int | None = None,
@@ -1806,9 +1845,9 @@ def gerar_log_consolidado_ia(
     )
 
     if not blocos_tickets:
-        corpo_final = cabecalho_geral + "Nenhum ticket encerrado encontrado para este filtro.\n"
+        corpo_final = cabecalho_geral + PROMPT_ANALISE_IA_LOG + "Nenhum ticket encerrado encontrado para este filtro.\n"
     else:
-        corpo_final = cabecalho_geral + "\n".join(blocos_tickets)
+        corpo_final = cabecalho_geral + PROMPT_ANALISE_IA_LOG + "\n".join(blocos_tickets)
 
     slug_cat = CATEGORIAS_SLUG.get(categoria, "Todos") if categoria else "Todos"
     slug_per = f"{dias}d" if dias and dias > 0 else "Completo"
@@ -1916,7 +1955,7 @@ def gerar_log_teste_ia() -> tuple[io.BytesIO, dict]:
         f"[18:10:50] [SISTEMA] Ticket encerrado por Ecco-Atende (Luna).\n"
     )
 
-    corpo_final = cabecalho_geral + blocos_ficticios
+    corpo_final = cabecalho_geral + PROMPT_ANALISE_IA_LOG + blocos_ficticios
     stamp_arq = agora.strftime("%Y%m%d_%H%M")
     nome_arquivo = f"EccoAtende_Log_TESTE_IA_{stamp_arq}.log"
 

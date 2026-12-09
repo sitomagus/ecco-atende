@@ -907,7 +907,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"Você está livre no momento. Há <b>{total_abertos}</b> ticket(s) aguardando na fila.\n"
             "Use os atalhos abaixo para filtrar por assunto e assumir direto pelo PV (1 por vez):\n\n"
             "• <code>/fila</code> — abrir painel de tickets e filtros\n"
-            "• <code>/identificador NovoApelido</code> — alterar apelido anônimo",
+            "• <code>/identificador NovoApelido</code> — alterar apelido anônimo"
+            + ("\n• <code>/log ajuda</code> — exportar logs e filtros para IA" if _eh_superadmin(user.id) else ""),
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton(f"📋 Ver fila de tickets ({total_abertos})", callback_data="sac|fila|todas")],
                 [
@@ -1044,6 +1045,17 @@ async def cmd_fila(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 
+TUTORIAL_LOG_HTML = (
+    "📘 <b>Como exportar logs para análise em IA:</b>\n"
+    "• <code>/log</code> — exporta todos os tickets encerrados do histórico completo.\n"
+    "• <code>/log 7</code> ou <code>/log 30d</code> — exporta apenas os últimos 7 ou 30 dias.\n"
+    "• <code>/log sac</code>, <code>/log pagamentos</code>, <code>/log denuncia</code> ou <code>/log sugestao</code> — filtra por assunto.\n"
+    "• <code>/log sac 15d</code> — combina assunto e período.\n"
+    "• <code>/logteste</code> — gera um log fictício de demonstração (não mexe no banco).\n\n"
+    "💡 <i>O arquivo <code>.log</code> já vai com o prompt de auditoria embutido no topo: basta anexar em qualquer IA e pedir para analisar.</i>"
+)
+
+
 async def cmd_log(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Gera e envia um arquivo .log consolidado com todas as conversas para análise em IA (apenas SUPER_ADMINS)."""
     user = update.effective_user
@@ -1051,8 +1063,14 @@ async def cmd_log(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user or not msg or not _eh_superadmin(user.id):
         return
 
+    args_raw = [a.lower().strip() for a in (context.args or []) if a.strip()]
+    if any(t in ("ajuda", "help", "tutorial", "info", "?") for t in args_raw):
+        await msg.reply_text(TUTORIAL_LOG_HTML, parse_mode="HTML")
+        return
+
     categoria = None
     dias = None
+    invalido = False
 
     mapa_cat = {
         "sac": "sac",
@@ -1068,12 +1086,20 @@ async def cmd_log(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "sugestoes": "sugestao",
     }
 
-    for arg in (context.args or []):
-        token = arg.lower().strip()
+    for token in args_raw:
         if token in mapa_cat:
             categoria = mapa_cat[token]
         elif re.fullmatch(r"\d+d?", token):
             dias = int(token.rstrip("d"))
+        else:
+            invalido = True
+
+    if invalido:
+        await msg.reply_text(
+            "⚠️ Parâmetro não reconhecido.\n\n" + TUTORIAL_LOG_HTML,
+            parse_mode="HTML",
+        )
+        return
 
     aviso = await msg.reply_text("📦 Gerando log consolidado de atendimentos para análise...")
     buf, stats = await asyncio.to_thread(gerar_log_consolidado_ia, categoria, dias)
@@ -1085,7 +1111,8 @@ async def cmd_log(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🎫 <b>Tickets encerrados:</b> {stats['total_tickets']}\n"
         f"💬 <b>Mensagens registradas:</b> {stats['total_msgs']}\n"
         f"⏰ <b>Por inatividade:</b> {stats['total_inatividade']}\n\n"
-        "<i>Pronto para enviar direto em uma IA e pedir análise de dúvidas frequentes, gargalos e qualidade do suporte.</i>"
+        "<i>Prompt de análise já embutido no arquivo — basta anexar em qualquer IA e pedir para analisar.</i>\n"
+        "<i>Envie <code>/log ajuda</code> para ver filtros por período e assunto.</i>"
     )
 
     destino_chat = user.id if msg.chat.type != "private" else msg.chat.id
@@ -1121,7 +1148,8 @@ async def cmd_logteste(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🎫 <b>Tickets simulados:</b> {stats['total_tickets']}\n"
         f"💬 <b>Mensagens registradas:</b> {stats['total_msgs']}\n"
         f"⏰ <b>Por inatividade:</b> {stats['total_inatividade']}\n\n"
-        "<i>Este arquivo usa dados fictícios (não altera o banco real) para você testar o formato do log em uma IA.</i>"
+        "<i>Prompt de análise já embutido no topo do arquivo — basta anexar em qualquer IA e pedir para analisar.</i>\n\n"
+        + TUTORIAL_LOG_HTML
     )
 
     destino_chat = user.id if msg.chat.type != "private" else msg.chat.id
